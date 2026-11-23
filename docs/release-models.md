@@ -32,6 +32,14 @@ cargo build --release --features release-models --bin pbrain-figrid
 Normal crate builds retain their existing public assets. This GitHub release does
 not publish a new crates.io package. Stop/progress APIs are off unless installed.
 
+## Packed codebook updates
+
+When packed line windows are enabled, pbrain reuses them for full-vocabulary
+integer codebook updates. Set `NORU_SHARED_CODEBOOK_PATTERNS=0` to use the
+bitboard extractor while retaining packed board updates. Library callers can
+opt in through `Searcher::set_use_shared_codebook_patterns` after enabling packed
+line windows on the same searcher.
+
 ## Exact INT8 embedding format
 
 `NGCB8E1\0` stores dim=32, rank=8 and 199827 rows, an FP32 bias, scales 32/64/64,

@@ -1,0 +1,135 @@
+{
+  "base": "6cc7d9de185feb2a800a6c050153ea5719557ec9",
+  "freeze": {
+    "production_sources": {
+      "bin/environment.rs": "d07ab8885efaf4fc81481cb0f77e08e7cd5590cf07dc3680aeb0b0d0d842df18",
+      "bin/pbrain_engine.rs": "012da9f346d13c6744d757840d7a6a61af4f2818be8d9e7557c7e8d70a450251",
+      "src/codebook_eval.rs": "819bef7151f4b877dc86de1d688ec400683dfb8646df5fcbeb4aed403952c482",
+      "src/search.rs": "53996c96bf53b41dc903e421e98028324fb53ad5573445b0b941fa94607c4a3c",
+      "src/packed_codebook_tests.rs": "9d0587007b52a11fbf621c5a514dfca6901445cc87bfa60bddb001b63eb523fe"
+    },
+    "diagnostic_pbrain": "25420969b226cd93f75c2d29bce119c0fc5621eeac973a781d35946ffc90aac0",
+    "roster": "d46003b7468030c976f2e7df8f7b55550cb2472589736289720c6606990776cd",
+    "runner": "4cb10b276e9e8bb1180fdb494f83c49eb943ea22fb4e316986aa573c29583c49",
+    "prereg": "954baac455bca5ba8c37aa7131ff69db446fb9b02809ca1ed426c439c8b44208",
+    "models": {
+      "kg11_freestyle15.ngcb8.gz": "7d8541ff225314f5a3cbb56227c922f7de2094d587310c0c72c5a4d8584659f2",
+      "kg14_caro.ngcb8.gz": "199475c041d013b6f84a22639236829f7bcc62cc74ea8ae6fce8af9ddf876717",
+      "ng3_board20.ngcb8.gz": "fd3760bae4a57108498ab2677fbb514bbb3df36f650483a1d5ad3f562bfb01fc",
+      "ng3_renju.ngcb8.gz": "7dafc37d832746da8dfaab7b976384e63c7cfba98d02064195a7a2cc54ca9d40",
+      "ng3_standard_omok.ngcb8.gz": "b50caae22f1754b600935288143c7eff6f6e2c0c1bafd57b0e17689e0993d290",
+      "ordering_flat_v52.bin.gz": "5d17a4e7c1bb0f0f7c8ce1d823ebf9d9a1645946e455de40ce64b3c91757ef1d"
+    }
+  },
+  "diagnostic": {
+    "machine": {
+      "pending_update": [],
+      "cpu_busy_fraction": 0.1435546875
+    },
+    "binary_sha256": "0ef7a78d3533e60e2c915a028882be3bda824e0256463687f3d3e7e5dacd22ed"
+  },
+  "summary": {
+    "cases": 24,
+    "faster": 24,
+    "median_ratio": 1.179348957405523,
+    "confidence_interval": [
+      1.1605195881132782,
+      1.1953880677861177
+    ],
+    "by_rule": {
+      "0": 1.1884189061831283,
+      "1": 1.173929531725522
+    },
+    "exact_cases": 28,
+    "searches": 248,
+    "data_sha": "d8f3d6871e3f1a87622a914ca198b861f964ba471db39e7d48639e05cf90b4b1",
+    "gate": true,
+    "end_machine": {
+      "pending_update": [],
+      "cpu_busy_fraction": 0.2646484375
+    }
+  },
+  "test_results": {
+    "library_pass": 374,
+    "library_ignored": 18,
+    "pbrain_pass": 14
+  },
+  "final_smoke": {
+    "binary_sha": "d14d1c57f7c5b55ce9d36134d9e4aeed4812577fbcef7a34341ec44196fc68e7",
+    "cases": [
+      {
+        "id": "be2-r0-test-00033",
+        "size": 15,
+        "rule": 0,
+        "printed_signature": [
+          "9,7",
+          "5-5 | Eval -3 | Node 3K"
+        ]
+      },
+      {
+        "id": "be2-r0-test-00034",
+        "size": 15,
+        "rule": 0,
+        "printed_signature": [
+          "8,11",
+          "5-5 | Eval -8 | Node 8K"
+        ]
+      },
+      {
+        "id": "be2-r1-test-00032",
+        "size": 15,
+        "rule": 1,
+        "printed_signature": [
+          "8,7",
+          "5-5 | Eval -17 | Node 8K"
+        ]
+      },
+      {
+        "id": "be2-r1-test-00033",
+        "size": 15,
+        "rule": 1,
+        "printed_signature": [
+          "8,8",
+          "5-5 | Eval -27 | Node 4K"
+        ]
+      },
+      {
+        "id": "be2-r0-test-00033-20",
+        "size": 20,
+        "rule": 0,
+        "printed_signature": [
+          "7,7",
+          "5-5 | Eval -2 | Node 2K"
+        ]
+      },
+      {
+        "id": "be2-r0-test-00034-20",
+        "size": 20,
+        "rule": 0,
+        "printed_signature": [
+          "10,13",
+          "5-5 | Eval -9 | Node 3K"
+        ]
+      },
+      {
+        "id": "be2-r0-test-00036-20",
+        "size": 20,
+        "rule": 0,
+        "printed_signature": [
+          "14,8",
+          "5-5 | Eval -3 | Node 3K"
+        ]
+      },
+      {
+        "id": "be2-r0-test-00038-20",
+        "size": 20,
+        "rule": 0,
+        "printed_signature": [
+          "9,8",
+          "5-5 | Eval 46 | Node 1K"
+        ]
+      }
+    ]
+  },
+  "independent_review": "PASS"
+}

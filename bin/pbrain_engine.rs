@@ -827,7 +827,11 @@ impl Engine {
         #[cfg(feature = "codebook-eval")]
         searcher.set_use_codebook_directional_delta(codebook_directional_delta_enabled());
         searcher.set_use_candidate_frontier(candidate_frontier_enabled());
-        searcher.set_use_packed_line_windows(packed_line_windows_enabled());
+        let packed_windows = packed_line_windows_enabled();
+        searcher.set_use_packed_line_windows(packed_windows);
+        searcher.set_use_shared_codebook_patterns(
+            packed_windows && search_switch_enabled("NORU_SHARED_CODEBOOK_PATTERNS"),
+        );
         let (policy_move, policy_move_label) = load_policy_move()?;
         searcher.set_policy_move(policy_move);
         searcher.set_demote_preempt_three(demote_preempt_three_enabled());

@@ -764,6 +764,15 @@ fn history_gravity_update(slot: &mut i32, bonus: i32) {
 trait SearchEvalState {
     fn push_move(&mut self, board: &Board, mv: Move, profile_enabled: bool)
     -> EvalStateStepProfile;
+    fn push_move_with_search_state(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        profile_enabled: bool,
+        _search_state: Option<&BoardSearchState>,
+    ) -> EvalStateStepProfile {
+        self.push_move(board, mv, profile_enabled)
+    }
     fn pop_move(&mut self, profile_enabled: bool) -> EvalStateStepProfile;
     fn eval(&mut self, board: &Board, profile_enabled: bool) -> (i32, EvalStateStepProfile);
     /// Per-move policy: materialise the leaf evaluator for policy inputs. False when the evaluator cannot supply
@@ -900,6 +909,18 @@ impl<W: QuantizedCodebookAccess> SearchEvalState for QuantizedCodebookEvalState<
             .push_move_profiled_with_access(board, mv, self.weights, profile_enabled)
     }
 
+    fn push_move_with_search_state(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        profile_enabled: bool,
+        search_state: Option<&BoardSearchState>,
+    ) -> EvalStateStepProfile {
+        self.inc.push_move_profiled_with_search_state(
+            board, mv, self.weights, profile_enabled, search_state,
+        )
+    }
+
     fn pop_move(&mut self, profile_enabled: bool) -> EvalStateStepProfile {
         self.inc
             .pop_move_profiled_with_access(self.weights, profile_enabled)
@@ -992,6 +1013,7 @@ pub struct Searcher {
     /// Enable packed Pattern4 window maintenance in search-local sidecar
     /// state. Keeping this out of `Board` preserves its public layout.
     use_packed_line_windows: bool,
+    use_shared_codebook_patterns: bool,
     /// Enable incremental D4 hashes in search-local sidecar state.
     ///
     /// This is an experimental observer only: no TT, VCT, or move-selection
@@ -1073,6 +1095,7 @@ impl Searcher {
             use_tail_threat_materialize: false,
             use_candidate_frontier: false,
             use_packed_line_windows: false,
+            use_shared_codebook_patterns: false,
             use_d4_hash_sidecar: false,
             use_root_vct_for_audit: true,
             // 0.8.6: directional delta is the default eval path (bit-exact,
@@ -1357,6 +1380,21 @@ impl Searcher {
         self.use_packed_line_windows = enabled;
     }
 
+    /// Reuse maintained packed windows for full-vocabulary integer codebook
+    /// updates. Packed window maintenance must also be enabled.
+    pub fn set_use_shared_codebook_patterns(&mut self, enabled: bool) {
+        self.use_shared_codebook_patterns = enabled;
+    }
+
+    #[inline]
+    fn shared_codebook_board_state(&self) -> Option<&BoardSearchState> {
+        if self.use_shared_codebook_patterns {
+            self.board_search_state.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Enable incremental D4 hashes in the search-local sidecar.
     ///
     /// The hashes are maintained across searched make/undo operations but are
@@ -1598,7 +1636,9 @@ impl Searcher {
             } else {
                 scratch.make_move(mv);
             }
-            extractor.push_move_profiled_with_access(&scratch, mv, weights, false);
+            extractor.push_move_profiled_with_search_state(
+                &scratch, mv, weights, false, self.shared_codebook_board_state(),
+            );
             let quiet_ongoing = scratch.game_result() == GameResult::Ongoing
                 && attack == ThreatKind::None
                 && block == ThreatKind::None;
@@ -2046,7 +2086,7 @@ impl Searcher {
             self.push_threat_field(board, mv);
             self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
-            let detail = inc.push_move(board, mv, self.profile.enabled);
+            let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
             self.profile.add_eval_state_detail(detail);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
@@ -2528,7 +2568,7 @@ impl Searcher {
         self.push_threat_field(board, mv);
         self.stress_threat_field_query(board);
         let profile_start = self.profile_start();
-        let detail = inc.push_move(board, mv, self.profile.enabled);
+        let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
         self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
         self.profile.add_eval_state_detail(detail);
         self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
@@ -2790,7 +2830,7 @@ impl Searcher {
             self.push_threat_field(board, mv);
             self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
-            let detail = inc.push_move(board, mv, self.profile.enabled);
+            let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
             self.profile.add_eval_state_detail(detail);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);

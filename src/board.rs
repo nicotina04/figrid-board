@@ -327,6 +327,11 @@ impl BoardSearchState {
             .map(|windows| windows[cell][dir_idx])
     }
 
+    #[inline]
+    pub(crate) fn packed_lines(&self, cell: usize) -> Option<&[u32; 4]> {
+        self.line_packed_windows.as_ref().map(|windows| &windows[cell])
+    }
+
     /// Enable or disable the exact-order incremental candidate frontier.
     ///
     /// Enabling performs one full rebuild at the supplied root.

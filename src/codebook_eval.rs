@@ -6,14 +6,16 @@
 
 use super::engine;
 use cb2vec::{ReversibleTokenJournal, TokenDelta, TokenDeltaReplay, TokenDeltaSink};
-use engine::board::{BOARD_SIZE, Board, Move, NUM_CELLS, Stone};
+use engine::board::{BOARD_SIZE, Board, BoardSearchState, Move, NUM_CELLS, Stone};
 use engine::factored_codebook::FactoredQuantizedCodebookWeights;
 use engine::pattern_table::{
-    FULL_PATTERN_NUM_IDS, PATTERN_NUM_IDS, full_id_for_cell_dir, full_ids_for_cell, full_swap_id,
+    FULL_PATTERN_NUM_IDS, PATTERN_NUM_IDS, full_id_for_cell_dir, full_ids_for_cell, full_lookup_id,
+    full_swap_id,
     swap_mapped_id,
 };
 pub use engine::search::EvalStateStepProfile;
 use serde_json::Value;
+use std::sync::OnceLock;
 
 const MAX_DIRTY_CELLS: usize = 41;
 // One move changes at most eleven Pattern4 windows in each of four directions.
@@ -1262,10 +1264,25 @@ impl PatternJournal {
     }
 
     /// `mv` is the stone just placed (the dirty cells are the ones on its four lines).
-    fn push_after(&mut self, board: &Board, mv: Move, dirty: &[usize]) -> usize {
+    fn push_after(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        dirty: &[usize],
+        board_search_state: Option<&BoardSearchState>,
+    ) -> usize {
         match self {
             Self::Legacy(journal) => journal.push_after(board.line_pattern_ids.as_ref(), dirty),
             Self::Full { journal, scratch } => {
+                let packed = board_search_state.filter(|state| state.packed_line_windows_enabled());
+                debug_assert!(packed.is_none_or(|state| state.is_synchronized(board)));
+                // Reuse the Board's raw Black-relative packed window.
+                let directional_id = |cell, dir| match packed {
+                    Some(state) => full_lookup_id(
+                        state.packed_line_window(cell, dir).expect("enabled packed windows"),
+                    ),
+                    None => full_id_for_cell_dir(&board.black, &board.white, cell, dir),
+                };
                 // A stone changes only the windows that contain it: for a dirty cell on one of the
                 // four lines through the move, just that line's direction. Re-reading the other
                 // three windows (as the full recompute did) cost about a quarter of search time.
@@ -1276,7 +1293,11 @@ impl PatternJournal {
                 for &cell in dirty {
                     scratch[cell] = logical[cell];
                     if cell == mv {
-                        scratch[cell] = full_ids_for_cell(&board.black, &board.white, cell);
+                        scratch[cell] = match packed {
+                            Some(_) => std::array::from_fn(|dir| directional_id(cell, dir)),
+                            None => full_ids_for_cell(&board.black, &board.white, cell),
+                        };
+                        debug_assert_eq!(scratch[cell], full_ids_for_cell(&board.black, &board.white, cell));
                         continue;
                     }
                     let dr = (cell / BOARD_SIZE) as i32 - mr;
@@ -1292,12 +1313,8 @@ impl PatternJournal {
                         debug_assert_eq!(dr, -dc, "dirty cell off the move's lines");
                         3
                     };
-                    scratch[cell][dir] =
-                        full_id_for_cell_dir(&board.black, &board.white, cell, dir);
-                    debug_assert_eq!(
-                        scratch[cell],
-                        full_ids_for_cell(&board.black, &board.white, cell)
-                    );
+                    scratch[cell][dir] = directional_id(cell, dir);
+                    debug_assert_eq!(scratch[cell], full_ids_for_cell(&board.black, &board.white, cell));
                 }
                 journal.push_after(scratch, dirty)
             }
@@ -1621,9 +1638,21 @@ impl IncrementalQuantizedCodebookEval {
         weights: &W,
         profile_enabled: bool,
     ) -> EvalStateStepProfile {
+        self.push_move_profiled_with_search_state(board, mv, weights, profile_enabled, None)
+    }
+
+    /// A supplied sidecar must describe `board` after the move.
+    pub(crate) fn push_move_profiled_with_search_state<W: QuantizedCodebookAccess>(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        weights: &W,
+        profile_enabled: bool,
+        board_search_state: Option<&BoardSearchState>,
+    ) -> EvalStateStepProfile {
         weights.validate_access();
         if self.directional_delta.is_some() {
-            return self.push_move_directional_delta(board, mv, weights, profile_enabled);
+            return self.push_move_directional_delta(board, mv, weights, profile_enabled, board_search_state);
         }
         let mut profile = EvalStateStepProfile {
             push_calls: 1,
@@ -1661,6 +1690,7 @@ impl IncrementalQuantizedCodebookEval {
         mv: Move,
         weights: &W,
         profile_enabled: bool,
+        board_search_state: Option<&BoardSearchState>,
     ) -> EvalStateStepProfile {
         weights.validate_access();
         let mut profile = EvalStateStepProfile {
@@ -1668,7 +1698,8 @@ impl IncrementalQuantizedCodebookEval {
             ..EvalStateStepProfile::default()
         };
         let start = EvalStateStepProfile::start(profile_enabled);
-        let dirty = dirty_cells_for_move(mv);
+        static CELLS: OnceLock<Vec<Vec<usize>>> = OnceLock::new();
+        let dirty = &CELLS.get_or_init(|| (0..NUM_CELLS).map(dirty_cells_for_move).collect())[mv];
         profile.add_dirty_list(start);
         debug_assert!(dirty.len() <= MAX_DIRTY_CELLS);
 
@@ -1678,7 +1709,7 @@ impl IncrementalQuantizedCodebookEval {
             .as_mut()
             .expect("directional delta state enabled");
         debug_assert!(state.journal.depth() < NUM_CELLS);
-        let direction_deltas = state.journal.push_after(board, mv, &dirty);
+        let direction_deltas = state.journal.push_after(board, mv, dirty, board_search_state);
         profile.add_frame_write(start);
 
         self.last_dirty_cells = dirty.len();
@@ -1951,10 +1982,15 @@ impl IncrementalQuantizedCodebookEval {
         let mut row = vec![0i32; dim];
         let mut sum = vec![0f32; dim];
         let mut sq = vec![0f32; dim];
-        for (k, id) in ids_for_cell(board, cell, full_vocab)
-            .into_iter()
-            .enumerate()
-        {
+        let ids = if full_vocab {
+            match self.directional_delta.as_ref().map(|s| &s.journal) {
+                Some(PatternJournal::Full { journal, .. }) => journal.logical_tokens()[cell],
+                _ => ids_for_cell(board, cell, full_vocab),
+            }
+        } else {
+            ids_for_cell(board, cell, full_vocab)
+        };
+        for (k, id) in ids.into_iter().enumerate() {
             let id = if white { swap_id(id, full_vocab) } else { id };
             row.fill(0);
             weights.add_embedding_to(id, &mut row);
@@ -3299,3 +3335,7 @@ mod tests {
 }
 
 include!("exact_i8.rs");
+
+#[cfg(test)]
+#[path = "packed_codebook_tests.rs"]
+mod packed_codebook_tests;

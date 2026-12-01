@@ -343,6 +343,54 @@ pub fn classify_move_fast(board: &Board, mv: Move, side: Stone) -> ThreatKind {
     classify_move_fast_with_flags(board, mv, side, false, false)
 }
 
+/// Each three-bit field holds up to four directional contributions. Black is
+/// stored in the low half and white in the high half of a single table entry.
+fn threat_counts(threat: WindowThreat) -> u32 {
+    match threat {
+        WindowThreat::Five => 1 << 9,
+        WindowThreat::OpenFour => 1 << 6,
+        WindowThreat::ClosedFour => 1 << 3,
+        WindowThreat::OpenThree => 1,
+        _ => 0,
+    }
+}
+
+fn combined_threat(counts: u16) -> ThreatKind {
+    let closed_fours = (counts >> 3) & 7;
+    let threes = counts & 7;
+    if counts >> 9 != 0 { ThreatKind::Five }
+    else if (counts >> 6) & 7 != 0 { ThreatKind::OpenFour }
+    else if closed_fours >= 2 { ThreatKind::DoubleFour }
+    else if closed_fours == 1 && threes > 0 { ThreatKind::FourThree }
+    else if threes >= 2 { ThreatKind::DoubleThree }
+    else if closed_fours == 1 { ThreatKind::ClosedFour }
+    else if threes == 1 { ThreatKind::OpenThree }
+    else { ThreatKind::None }
+}
+
+pub(crate) fn classify_freestyle_pair(board: &Board, mv: Move) -> (ThreatKind, ThreatKind) {
+    use engine::pattern_table::PATTERN_NUM_IDS;
+    static TABLE: OnceLock<[u32; PATTERN_NUM_IDS]> = OnceLock::new();
+    let ids = board.line_pattern_ids[mv];
+    let side = board.side_to_move;
+    if ids.contains(&PATTERN_RARE_ID) {
+        return (classify_move_fast(board, mv, side), classify_move_fast(board, mv, side.opponent()));
+    }
+    let table = TABLE.get_or_init(|| std::array::from_fn(|id| {
+        let pid = id as u16;
+        let black = threat_counts(pattern_threat_after_my_play(pid));
+        let white = threat_counts(pattern_threat_after_my_play(swap_mapped_id(pid)));
+        black | (white << 16)
+    }));
+    let counts: u32 = ids.into_iter().map(|id| table[id as usize]).sum();
+    let black = combined_threat(counts as u16);
+    let white = combined_threat((counts >> 16) as u16);
+    match side {
+        Stone::Black => (black, white),
+        Stone::White => (white, black),
+    }
+}
+
 /// RQ572 audit hook: expose the slow rule-scan classifier with the same
 /// flags as the fast Pattern4 classifier. This is not used by search.
 pub fn classify_move_rules_with_flags_for_audit(

@@ -827,7 +827,11 @@ impl Engine {
         #[cfg(feature = "codebook-eval")]
         searcher.set_use_codebook_directional_delta(codebook_directional_delta_enabled());
         searcher.set_use_candidate_frontier(candidate_frontier_enabled());
-        searcher.set_use_packed_line_windows(packed_line_windows_enabled());
+        let packed_windows = packed_line_windows_enabled();
+        searcher.set_use_packed_line_windows(packed_windows);
+        searcher.set_use_shared_codebook_patterns(
+            packed_windows && search_switch_enabled("NORU_SHARED_CODEBOOK_PATTERNS"),
+        );
         let (policy_move, policy_move_label) = load_policy_move()?;
         searcher.set_policy_move(policy_move);
         searcher.set_demote_preempt_three(demote_preempt_three_enabled());
@@ -838,6 +842,16 @@ impl Engine {
         // Resolving the search switches here reports a bad NORU_POLICY_ORDER
         // (or NORU_POLICY_REDUCE without a table) at startup instead of at the
         // first search.
+        searcher.set_prior_reply(search_switch_enabled("NORU_PRIOR_REPLY"));
+        searcher.set_root_reuse(std::env::var("NORU_ROOT_REUSE").is_ok_and(|v| env_bool_default(&v, false)));
+        searcher.set_qfive_prefilter(search_switch_enabled("NORU_QFIVE_PREFILTER"));
+        searcher.set_paired_threats(search_switch_enabled("NORU_PAIRED_THREATS"));
+        searcher.set_packed_open_twos(search_switch_enabled("NORU_PACKED_OPEN_TWOS"));
+        searcher.set_sparse_fives(search_switch_enabled("NORU_SPARSE_FIVES"));
+        searcher.set_direct_winning_child(search_switch_enabled("NORU_DIRECT_WINNING_CHILD"));
+        searcher.set_forced_skip_eval(search_switch_enabled("NORU_FORCED_SKIP_EVAL"));
+        searcher.set_retry_full(search_switch_enabled("NORU_RETRY_FULL"));
+        searcher.set_root_beta_cut(search_switch_enabled("NORU_ROOT_BETA_CUT"));
         let search_config = searcher.config_summary()?;
         #[cfg(feature = "codebook-eval")]
         let codebook_config = {
@@ -986,7 +1000,8 @@ impl Engine {
         let result = self
             .searcher
             .search(&mut self.board, &self.weights, max_depth, time_limit);
-        emit_search_message(&result, search_start.elapsed());
+        let elapsed = search_start.elapsed();
+        emit_search_message(&result, elapsed);
         // Never emit an illegal move (occupied, or a Renju forbidden point for black).
         let board = &self.board;
         let mv = result

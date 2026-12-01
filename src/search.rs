@@ -414,10 +414,10 @@ fn blocks_reverse_futility(opp: ThreatKind) -> bool {
 fn sound_reply_from_classified(
     board: &Board,
     classified: &[ClassifiedMove],
-) -> engine::p4r0_census::SoundReply {
+) -> (engine::p4r0_census::SoundReply, Option<Move>) {
     use engine::p4r0_census::SoundReply;
     if !engine::p4r0_census::rule_admits_restriction(board.effective_rule_set()) {
-        return SoundReply::NotForced;
+        return (SoundReply::NotForced, None);
     }
     let mut win: Option<Move> = None;
     let mut block: Option<Move> = None;
@@ -431,12 +431,13 @@ fn sound_reply_from_classified(
             block = Some(block.map_or(c.mv, |b| b.min(c.mv)));
         }
     }
-    match (blocks, win, block) {
+    let reply = match (blocks, win, block) {
         (0, _, _) => SoundReply::NotForced,
         (_, Some(win), _) => SoundReply::WinNow(win),
         (1, None, Some(block)) => SoundReply::OnlyBlock(block),
         _ => SoundReply::Lost,
-    }
+    };
+    (reply, win)
 }
 
 #[derive(Debug, Clone)]
@@ -764,6 +765,15 @@ fn history_gravity_update(slot: &mut i32, bonus: i32) {
 trait SearchEvalState {
     fn push_move(&mut self, board: &Board, mv: Move, profile_enabled: bool)
     -> EvalStateStepProfile;
+    fn push_move_with_search_state(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        profile_enabled: bool,
+        _search_state: Option<&BoardSearchState>,
+    ) -> EvalStateStepProfile {
+        self.push_move(board, mv, profile_enabled)
+    }
     fn pop_move(&mut self, profile_enabled: bool) -> EvalStateStepProfile;
     fn eval(&mut self, board: &Board, profile_enabled: bool) -> (i32, EvalStateStepProfile);
     /// Per-move policy: materialise the leaf evaluator for policy inputs. False when the evaluator cannot supply
@@ -900,6 +910,18 @@ impl<W: QuantizedCodebookAccess> SearchEvalState for QuantizedCodebookEvalState<
             .push_move_profiled_with_access(board, mv, self.weights, profile_enabled)
     }
 
+    fn push_move_with_search_state(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        profile_enabled: bool,
+        search_state: Option<&BoardSearchState>,
+    ) -> EvalStateStepProfile {
+        self.inc.push_move_profiled_with_search_state(
+            board, mv, self.weights, profile_enabled, search_state,
+        )
+    }
+
     fn pop_move(&mut self, profile_enabled: bool) -> EvalStateStepProfile {
         self.inc
             .pop_move_profiled_with_access(self.weights, profile_enabled)
@@ -992,6 +1014,7 @@ pub struct Searcher {
     /// Enable packed Pattern4 window maintenance in search-local sidecar
     /// state. Keeping this out of `Board` preserves its public layout.
     use_packed_line_windows: bool,
+    use_shared_codebook_patterns: bool,
     /// Enable incremental D4 hashes in search-local sidecar state.
     ///
     /// This is an experimental observer only: no TT, VCT, or move-selection
@@ -1041,6 +1064,18 @@ pub struct Searcher {
     tt_context: Option<u64>,
     /// Use the best fully searched root move of an interrupted iteration.
     use_partial_iteration: bool,
+    prior_reply: bool,
+    root_reuse: bool,
+    forced_skip_eval: bool,
+    qfive_prefilter: bool,
+    paired_threats: bool,
+    packed_open_twos: bool,
+    sparse_fives: bool,
+    direct_winning_child: bool,
+    retry_full: bool,
+    root_beta_cut: bool,
+    // Distinct TT replies seen while searching each child of the current root.
+    root_child_replies: [[u16; 2]; NUM_CELLS],
     /// Reverse futility pruning at shallow non-PV nodes.
     use_reverse_futility: bool,
     /// P4-R0 forced-node census. Counting only; never affects search output.
@@ -1073,6 +1108,7 @@ impl Searcher {
             use_tail_threat_materialize: false,
             use_candidate_frontier: false,
             use_packed_line_windows: false,
+            use_shared_codebook_patterns: false,
             use_d4_hash_sidecar: false,
             use_root_vct_for_audit: true,
             // 0.8.6: directional delta is the default eval path (bit-exact,
@@ -1102,6 +1138,17 @@ impl Searcher {
             keep_tt: true,
             tt_context: None,
             use_partial_iteration: true,
+            prior_reply: true,
+            root_reuse: false,
+            forced_skip_eval: true,
+            qfive_prefilter: true,
+            paired_threats: true,
+            packed_open_twos: true,
+            sparse_fives: true,
+            direct_winning_child: true,
+            retry_full: true,
+            root_beta_cut: true,
+            root_child_replies: [[u16::MAX; 2]; NUM_CELLS],
             use_reverse_futility: true,
             census: engine::p4r0_census::ForcedCensus::default(),
             census_scratch: Vec::with_capacity(16),
@@ -1255,12 +1302,62 @@ impl Searcher {
         config_summary(
             self.use_forced_restriction,
             &format!(
-                "keep_tt={}; partial_iteration={}; reverse_futility={}; ",
+                "keep_tt={}; partial_iteration={}; reverse_futility={}; prior_reply={}; root_reuse={}; forced_skip_eval={}; qfive_prefilter={}; retry_full={}; root_beta_cut={}; paired_threats={}; packed_open_twos={}; sparse_fives={}; direct_winning_child={}; ",
                 on_off(self.keep_tt),
                 on_off(self.use_partial_iteration),
                 on_off(self.use_reverse_futility),
+                on_off(self.prior_reply),
+                on_off(self.root_reuse),
+                on_off(self.forced_skip_eval),
+                on_off(self.qfive_prefilter),
+                on_off(self.retry_full),
+                on_off(self.root_beta_cut),
+                on_off(self.paired_threats),
+                on_off(self.packed_open_twos),
+                on_off(self.sparse_fives),
+                on_off(self.direct_winning_child),
             ),
         )
+    }
+
+    pub fn set_prior_reply(&mut self, enabled: bool) {
+        self.prior_reply = enabled;
+    }
+
+    pub fn set_root_reuse(&mut self, enabled: bool) {
+        self.root_reuse = enabled;
+    }
+
+    pub fn set_forced_skip_eval(&mut self, enabled: bool) {
+        self.forced_skip_eval = enabled;
+    }
+
+    pub fn set_qfive_prefilter(&mut self, enabled: bool) {
+        self.qfive_prefilter = enabled;
+    }
+
+    pub fn set_paired_threats(&mut self, enabled: bool) {
+        self.paired_threats = enabled;
+    }
+
+    pub fn set_packed_open_twos(&mut self, enabled: bool) {
+        self.packed_open_twos = enabled;
+    }
+
+    pub fn set_sparse_fives(&mut self, enabled: bool) {
+        self.sparse_fives = enabled;
+    }
+
+    pub fn set_direct_winning_child(&mut self, enabled: bool) {
+        self.direct_winning_child = enabled;
+    }
+
+    pub fn set_retry_full(&mut self, enabled: bool) {
+        self.retry_full = enabled;
+    }
+
+    pub fn set_root_beta_cut(&mut self, enabled: bool) {
+        self.root_beta_cut = enabled;
     }
 
     pub fn set_node_limit(&mut self, limit: Option<u64>) {
@@ -1355,6 +1452,21 @@ impl Searcher {
     /// remain layout- and behavior-compatible for library callers.
     pub fn set_use_packed_line_windows(&mut self, enabled: bool) {
         self.use_packed_line_windows = enabled;
+    }
+
+    /// Reuse maintained packed windows for full-vocabulary integer codebook
+    /// updates. Packed window maintenance must also be enabled.
+    pub fn set_use_shared_codebook_patterns(&mut self, enabled: bool) {
+        self.use_shared_codebook_patterns = enabled;
+    }
+
+    #[inline]
+    fn shared_codebook_board_state(&self) -> Option<&BoardSearchState> {
+        if self.use_shared_codebook_patterns {
+            self.board_search_state.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Enable incremental D4 hashes in the search-local sidecar.
@@ -1598,7 +1710,9 @@ impl Searcher {
             } else {
                 scratch.make_move(mv);
             }
-            extractor.push_move_profiled_with_access(&scratch, mv, weights, false);
+            extractor.push_move_profiled_with_search_state(
+                &scratch, mv, weights, false, self.shared_codebook_board_state(),
+            );
             let quiet_ongoing = scratch.game_result() == GameResult::Ongoing
                 && attack == ThreatKind::None
                 && block == ThreatKind::None;
@@ -1769,6 +1883,11 @@ impl Searcher {
         max_depth: u32,
     ) -> SearchResult {
         self.reset_threat_field(board);
+        if self.prior_reply {
+            self.root_child_replies.fill([u16::MAX; 2]);
+        }
+        let root_classes = self.root_reuse.then(|| self.classified_candidates(board));
+        self.policy_valid[0] = false;
         let mut best_result = SearchResult {
             best_move: None,
             score: 0,
@@ -1791,9 +1910,10 @@ impl Searcher {
             let mut beta = beta_init;
             let mut delta = ASPIRATION_INITIAL_DELTA;
 
+            let mut previous_failure = None;
             let iter_result = loop {
                 let current =
-                    self.root_pvs_iteration(board, weights, inc, depth, alpha, beta, prev_best);
+                    self.root_pvs_iteration(board, weights, inc, depth, alpha, beta, prev_best, root_classes.as_deref());
                 if self.aborted {
                     break current;
                 }
@@ -1801,19 +1921,26 @@ impl Searcher {
                 if !aspirate {
                     break current;
                 }
+                let failed_low = score <= alpha;
+                if self.retry_full && (failed_low || score >= beta) {
+                    if previous_failure == Some(failed_low) {
+                        break self.root_pvs_iteration(board, weights, inc, depth, -INF, INF, prev_best, root_classes.as_deref());
+                    }
+                    previous_failure = Some(failed_low);
+                }
                 if score <= alpha {
                     delta = (delta * 2).min(INF / 4);
                     alpha = (alpha - delta).max(-INF);
                     if alpha == -INF {
                         break self
-                            .root_pvs_iteration(board, weights, inc, depth, -INF, INF, prev_best);
+                            .root_pvs_iteration(board, weights, inc, depth, -INF, INF, prev_best, root_classes.as_deref());
                     }
                 } else if score >= beta {
                     delta = (delta * 2).min(INF / 4);
                     beta = (beta + delta).min(INF);
                     if beta == INF {
                         break self
-                            .root_pvs_iteration(board, weights, inc, depth, -INF, INF, prev_best);
+                            .root_pvs_iteration(board, weights, inc, depth, -INF, INF, prev_best, root_classes.as_deref());
                     }
                 } else {
                     break current;
@@ -2009,15 +2136,23 @@ impl Searcher {
         alpha_init: i32,
         beta_init: i32,
         prev_best: Option<Move>,
+        root_classes: Option<&[ClassifiedMove]>,
     ) -> (Option<Move>, i32) {
         let mut alpha = alpha_init;
         let beta = beta_init;
         let mut best_move: Option<Move> = None;
         let mut leader_score = -INF;
 
-        self.prepare_policy_move(board, inc, 0, depth, None);
+        // Root occupancy and policy inputs stay fixed throughout iterative deepening.
+        // History, killers and the previous PV can change, so always redo the ordering.
+        if root_classes.is_none() || !self.policy_valid[0] {
+            self.prepare_policy_move(board, inc, 0, depth, root_classes);
+        }
         let profile_start = self.profile_start();
-        let mut moves = self.order_moves(board, 0);
+        let mut moves = match root_classes {
+            Some(classes) => self.order_classified(board, 0, classes),
+            None => self.order_moves(board, 0),
+        };
         #[cfg(feature = "codebook-eval")]
         self.apply_white_root_order(board, &mut moves, prev_best);
         self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
@@ -2046,7 +2181,7 @@ impl Searcher {
             self.push_threat_field(board, mv);
             self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
-            let detail = inc.push_move(board, mv, self.profile.enabled);
+            let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
             self.profile.add_eval_state_detail(detail);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
@@ -2099,6 +2234,9 @@ impl Searcher {
 
             if score > alpha {
                 alpha = score;
+                if self.root_beta_cut && alpha >= beta {
+                    break;
+                }
             }
         }
 
@@ -2169,6 +2307,14 @@ impl Searcher {
             } else {
                 Some(entry.best_move as Move)
             };
+            if ply == 1 && self.prior_reply {
+                if let (Some(&parent), Some(reply)) = (board.history.last(), tt_move) {
+                    let previous = &mut self.root_child_replies[parent];
+                    if previous[0] != reply as u16 {
+                        *previous = [reply as u16, previous[0]];
+                    }
+                }
+            }
             if entry.depth as u32 >= depth {
                 let cached = score_from_tt(entry.score, ply);
                 match entry.bound {
@@ -2248,16 +2394,23 @@ impl Searcher {
             self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
         }
         let mut forced_only: Option<Move> = None;
+        let mut known_win = None;
         if self.use_forced_restriction {
             use engine::p4r0_census::SoundReply;
             let reply = if staged {
                 engine::p4r0_census::sound_reply(board, &mut self.census_scratch)
             } else {
-                sound_reply_from_classified(board, &classified)
+                let (reply, win) = sound_reply_from_classified(board, &classified);
+                known_win = win;
+                reply
             };
             match reply {
                 SoundReply::NotForced => {}
-                SoundReply::WinNow(mv) | SoundReply::OnlyBlock(mv) => forced_only = Some(mv),
+                SoundReply::WinNow(mv) => {
+                    known_win = Some(mv);
+                    forced_only = Some(mv);
+                }
+                SoundReply::OnlyBlock(mv) => forced_only = Some(mv),
                 SoundReply::Lost => {
                     // We reply, they complete five: the loss is exactly two plies out.
                     return -(WIN_SCORE - (ply as i32 + 2));
@@ -2274,6 +2427,7 @@ impl Searcher {
                 searched_moves,
                 only,
                 true,
+                known_win == Some(only),
                 is_pv,
                 &mut alpha,
                 beta,
@@ -2317,6 +2471,7 @@ impl Searcher {
                         searched_moves,
                         mv,
                         is_forcing,
+                        false,
                         is_pv,
                         &mut alpha,
                         beta,
@@ -2386,6 +2541,20 @@ impl Searcher {
                 }
             }
 
+            if ply == 1 && self.prior_reply && depth >= 4 {
+                if let (Some(parent), Some(current)) = (prev1, tt_move) {
+                    let previous = self.root_child_replies[parent][1] as Move;
+                    if previous < NUM_CELLS && moves.first().is_some_and(|&(mv, _)| mv == current)
+                        && !classified.iter().any(|c| c.my == ThreatKind::Five || c.opp == ThreatKind::Five)
+                    {
+                        if let Some(rank) = moves.iter().position(|&(mv, forcing)| mv == previous && !forcing) {
+                            if rank > 1 {
+                                moves[1..=rank].rotate_right(1);
+                            }
+                        }
+                    }
+                }
+            }
             for &(mv, is_forcing) in moves.iter() {
                 let stop = self.search_alpha_beta_child(
                     board,
@@ -2396,6 +2565,7 @@ impl Searcher {
                     searched_moves,
                     mv,
                     is_forcing,
+                    known_win == Some(mv),
                     is_pv,
                     &mut alpha,
                     beta,
@@ -2463,6 +2633,7 @@ impl Searcher {
         move_idx: usize,
         mv: Move,
         is_forcing: bool,
+        known_win: bool,
         is_pv: bool,
         alpha: &mut i32,
         beta: i32,
@@ -2510,77 +2681,84 @@ impl Searcher {
             }
         }
 
-        let next_zob = board.zobrist
-            ^ engine::board::zobrist_stone_key(board.side_to_move, mv)
-            ^ engine::board::ZOBRIST_SIDE;
-        let profile_start = self.profile_start();
-        self.tt.prefetch(next_zob);
-        self.profile_add(SearchProfileBucket::Tt, profile_start);
-
-        if !is_forcing {
-            quiets_tried.push(mv);
-        }
-
-        let make_undo_profile_start = self.profile_start();
-        let profile_start = self.profile_start();
-        self.make_board_move(board, mv);
-        self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-        self.push_threat_field(board, mv);
-        self.stress_threat_field_query(board);
-        let profile_start = self.profile_start();
-        let detail = inc.push_move(board, mv, self.profile.enabled);
-        self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
-        self.profile.add_eval_state_detail(detail);
-        self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
-
-        let score = if move_idx == 0 {
-            -self.alpha_beta(board, weights, inc, depth - 1, ply + 1, -beta, -(*alpha))
+        let score;
+        if self.direct_winning_child && known_win {
+            // The child's terminal check returns this score before TT or evaluation.
+            // Keep the parent history, killer, bounds and TT bookkeeping below.
+            score = WIN_SCORE - (ply as i32 + 1);
         } else {
-            let reduction = lmr_reduction(
-                depth,
-                move_idx,
-                is_forcing,
-                is_killer,
-                self.policy_sorted_node(ply).then_some(policy_rank),
-            );
-            let reduced_depth = (depth - 1).saturating_sub(reduction);
-            let mut null_score = -self.alpha_beta(
-                board,
-                weights,
-                inc,
-                reduced_depth,
-                ply + 1,
-                -(*alpha) - 1,
-                -(*alpha),
-            );
-            if !self.aborted && reduction > 0 && null_score > *alpha {
-                null_score = -self.alpha_beta(
+            let next_zob = board.zobrist
+                ^ engine::board::zobrist_stone_key(board.side_to_move, mv)
+                ^ engine::board::ZOBRIST_SIDE;
+            let profile_start = self.profile_start();
+            self.tt.prefetch(next_zob);
+            self.profile_add(SearchProfileBucket::Tt, profile_start);
+
+            if !is_forcing {
+                quiets_tried.push(mv);
+            }
+
+            let make_undo_profile_start = self.profile_start();
+            let profile_start = self.profile_start();
+            self.make_board_move(board, mv);
+            self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
+            self.push_threat_field(board, mv);
+            self.stress_threat_field_query(board);
+            let profile_start = self.profile_start();
+            let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
+            self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
+            self.profile.add_eval_state_detail(detail);
+            self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
+
+            score = if move_idx == 0 {
+                -self.alpha_beta(board, weights, inc, depth - 1, ply + 1, -beta, -(*alpha))
+            } else {
+                let reduction = lmr_reduction(
+                    depth,
+                    move_idx,
+                    is_forcing,
+                    is_killer,
+                    self.policy_sorted_node(ply).then_some(policy_rank),
+                );
+                let reduced_depth = (depth - 1).saturating_sub(reduction);
+                let mut null_score = -self.alpha_beta(
                     board,
                     weights,
                     inc,
-                    depth - 1,
+                    reduced_depth,
                     ply + 1,
                     -(*alpha) - 1,
                     -(*alpha),
                 );
-            }
-            if !self.aborted && null_score > *alpha && null_score < beta {
-                -self.alpha_beta(board, weights, inc, depth - 1, ply + 1, -beta, -(*alpha))
-            } else {
-                null_score
-            }
-        };
+                if !self.aborted && reduction > 0 && null_score > *alpha {
+                    null_score = -self.alpha_beta(
+                        board,
+                        weights,
+                        inc,
+                        depth - 1,
+                        ply + 1,
+                        -(*alpha) - 1,
+                        -(*alpha),
+                    );
+                }
+                if !self.aborted && null_score > *alpha && null_score < beta {
+                    -self.alpha_beta(board, weights, inc, depth - 1, ply + 1, -beta, -(*alpha))
+                } else {
+                    null_score
+                }
+            };
 
-        let make_undo_profile_start = self.profile_start();
-        let profile_start = self.profile_start();
-        let detail = inc.pop_move(self.profile.enabled);
-        self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
-        self.profile.add_eval_state_detail(detail);
-        let profile_start = self.profile_start();
-        self.undo_board_move(board);
-        self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-        self.pop_threat_field(board);
-        self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
+            let make_undo_profile_start = self.profile_start();
+            let profile_start = self.profile_start();
+            let detail = inc.pop_move(self.profile.enabled);
+            self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
+            self.profile.add_eval_state_detail(detail);
+            let profile_start = self.profile_start();
+            self.undo_board_move(board);
+            self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
+            self.pop_threat_field(board);
+            self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
+        }
 
         if self.aborted {
             return true;
@@ -2674,16 +2852,28 @@ impl Searcher {
         // The completing-cell restriction is sound for Freestyle/Standard;
         // Caro end-blocks and forbidden-point rules need their own reply sets.
         let mut forced_reply = false;
-        let prechecked = if crate::p4r0_census::rule_admits_restriction(board.effective_rule_set()) {
+        let precheck = engine::p4r0_census::rule_admits_restriction(board.effective_rule_set())
+            && (!self.qfive_prefilter || may_complete_five(&board.black) || may_complete_five(&board.white));
+        let prechecked = if precheck && self.sparse_fives {
+            let us = board.side_to_move;
+            let mut wins = five_completions(board, us);
+            if wins.next().is_some() {
+                self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
+                return WIN_SCORE - (ply as i32 + 1);
+            }
+            let mut blocks = five_completions(board, us.opponent());
+            let block = blocks.next();
+            if blocks.next().is_some() {
+                self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
+                return -(WIN_SCORE - (ply as i32 + 2));
+            }
+            forced_reply = block.is_some();
+            block.map(|mv| (vec![mv], vec![(ThreatKind::None, ThreatKind::Five)]))
+        } else if precheck {
             let candidates = self.board_candidate_moves(board);
             let kinds: Vec<(ThreatKind, ThreatKind)> = candidates
                 .iter()
-                .map(|&mv| {
-                    (
-                        classify_move_fast(board, mv, board.side_to_move),
-                        classify_move_fast(board, mv, board.side_to_move.opponent()),
-                    )
-                })
+                .map(|&mv| self.classify_pair(board, mv))
                 .collect();
             if kinds.iter().any(|&(my, _)| my == ThreatKind::Five) {
                 self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
@@ -2703,10 +2893,17 @@ impl Searcher {
             None
         };
 
-        let profile_start = self.profile_start();
-        let (stand_pat, detail) = inc.eval(board, self.profile.enabled);
-        self.profile_add(SearchProfileBucket::Eval, profile_start);
-        self.profile.add_eval_state_detail(detail);
+        // A unique exact block guarantees one legal forcing child. Its search
+        // supplies the value at this node and passing is unavailable.
+        let stand_pat = if forced_reply && self.forced_skip_eval {
+            -INF
+        } else {
+            let profile_start = self.profile_start();
+            let (value, detail) = inc.eval(board, self.profile.enabled);
+            self.profile_add(SearchProfileBucket::Eval, profile_start);
+            self.profile.add_eval_state_detail(detail);
+            value
+        };
         if !forced_reply && qply >= QSEARCH_MAX_PLY {
             self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
             return stand_pat;
@@ -2723,12 +2920,7 @@ impl Searcher {
             let candidates = self.board_candidate_moves(board);
             let kinds = candidates
                 .iter()
-                .map(|&mv| {
-                    (
-                        classify_move_fast(board, mv, board.side_to_move),
-                        classify_move_fast(board, mv, board.side_to_move.opponent()),
-                    )
-                })
+                .map(|&mv| self.classify_pair(board, mv))
                 .collect();
             (candidates, kinds)
         });
@@ -2790,7 +2982,7 @@ impl Searcher {
             self.push_threat_field(board, mv);
             self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
-            let detail = inc.push_move(board, mv, self.profile.enabled);
+            let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
             self.profile.add_eval_state_detail(detail);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
@@ -3075,16 +3267,23 @@ impl Searcher {
         emitted[mv] = true;
         Some((score, mv, is_forcing))
     }
+    #[inline]
+    fn classify_pair(&self, board: &Board, mv: Move) -> (ThreatKind, ThreatKind) {
+        if self.paired_threats && board.effective_rule_set() == RuleSet::Freestyle {
+            engine::vct::classify_freestyle_pair(board, mv)
+        } else {
+            let side = board.side_to_move;
+            (classify_move_fast(board, mv, side), classify_move_fast(board, mv, side.opponent()))
+        }
+    }
+
     /// The node's candidate moves, each with its threat class for the side to move and for the opponent.
     fn classified_candidates(&self, board: &Board) -> Vec<ClassifiedMove> {
-        let stm = board.side_to_move;
-        let opponent = stm.opponent();
         self.board_candidate_moves(board)
             .into_iter()
-            .map(|mv| ClassifiedMove {
-                mv,
-                my: classify_move_fast(board, mv, stm),
-                opp: classify_move_fast(board, mv, opponent),
+            .map(|mv| {
+                let (my, opp) = self.classify_pair(board, mv);
+                ClassifiedMove { mv, my, opp }
             })
             .collect()
     }
@@ -3308,6 +3507,11 @@ impl Searcher {
                 .clamp(-HISTORY_CLAMP_2, HISTORY_CLAMP_2);
         }
 
+        if self.packed_open_twos {
+            if let Some(lines) = self.board_search_state.as_ref().and_then(|s| s.packed_lines(mv)) {
+                return (score + open_two_bonus(lines, board.side_to_move), is_forcing);
+            }
+        }
         for &(dr, dc) in &DIR {
             let my_info = scan_line(my, opp, row, col, dr, dc);
             if my_info.count == 2 && my_info.open_front && my_info.open_back {
@@ -3323,6 +3527,72 @@ impl Searcher {
 
         (score, is_forcing)
     }
+}
+
+fn open_two_bonus(lines: &[u32; 4], side: Stone) -> i32 {
+    // Packed cells 3..7 surround the empty anchor at index 5. An open
+    // two has a single adjacent stone and an empty terminal on each side.
+    const fn counts() -> [u8; 1024] {
+        let mut table = [0; 1024];
+        let mut key = 0;
+        while key < table.len() {
+            let left = (key >> 6) & 3;
+            let right = (key >> 2) & 3;
+            let stone = if left != 0 && key >> 8 == 0 && right == 0 {
+                left
+            } else if right != 0 && left == 0 && key & 3 == 0 {
+                right
+            } else {
+                0
+            };
+            table[key] = match stone { 1 => 1, 2 => 8, _ => 0 };
+            key += 1;
+        }
+        table
+    }
+    static COUNTS: [u8; 1024] = counts();
+    let total: u8 = lines.iter().map(|w| COUNTS[((w >> 6) & 1023) as usize]).sum();
+    let black = i32::from(total & 7);
+    let white = i32::from(total >> 3);
+    match side {
+        Stone::Black => 200 * black + 150 * white,
+        Stone::White => 200 * white + 150 * black,
+    }
+}
+
+/// Align the four possible supporters on either side to the empty cell.
+/// Linear board storage admits row wraps. Verify surviving cells with the
+/// same rule-aware classifier as the full scan, including Standard overlines.
+fn five_completions(board: &Board, side: Stone) -> impl Iterator<Item = Move> + '_ {
+    #[inline(always)]
+    fn in_direction<const D: usize>(prev: u128, cur: u128, next: u128) -> u128 {
+        let left = |n| (cur << n) | (prev >> (128usize - n));
+        let right = |n| (cur >> n) | (next << (128usize - n));
+        let left_pair: u128 = left(D) & left(2 * D);
+        let right_pair: u128 = right(D) & right(2 * D);
+        (left_pair & right_pair)
+            | (left_pair & left(3 * D) & (left(4 * D) | right(D)))
+            | (right_pair & right(3 * D) & (right(4 * D) | left(D)))
+    }
+
+    let words = match side { Stone::Black => board.black, Stone::White => board.white }.words();
+    let occupied = board.black.or(&board.white).words();
+    let mut candidates = BitBoard::EMPTY;
+    for (i, &cur) in words.iter().enumerate() {
+        let prev = i.checked_sub(1).map_or(0, |j| words[j]);
+        let next = words.get(i + 1).copied().unwrap_or(0);
+        let mut bits = (in_direction::<1>(prev, cur, next)
+            | in_direction::<{ BOARD_SIZE - 1 }>(prev, cur, next)
+            | in_direction::<BOARD_SIZE>(prev, cur, next)
+            | in_direction::<{ BOARD_SIZE + 1 }>(prev, cur, next)) & !occupied[i];
+        while bits != 0 {
+            let mv = 128 * i + bits.trailing_zeros() as usize;
+            if mv >= NUM_CELLS { break; }
+            candidates.set(mv);
+            bits &= bits - 1;
+        }
+    }
+    candidates.iter_ones().filter(move |&mv| classify_move_fast(board, mv, side) == ThreatKind::Five)
 }
 
 fn sort_packed_stage_moves(moves: &mut [(i32, Move, bool)]) {
@@ -3398,6 +3668,34 @@ const QS_ATTACK_TABLE: [i32; THREAT_KIND_COUNT] = [
     0,       // JumpThree
 ];
 
+/// A necessary condition for completing five. Row wraps and occupied gaps can
+/// yield false positives; the regular rule-aware classifier resolves those.
+#[inline]
+fn may_complete_five(stones: &BitBoard) -> bool {
+    #[inline(always)]
+    fn direction<const STEP: usize>(words: &[u128]) -> bool {
+        for (i, &a) in words.iter().enumerate() {
+            let next = words.get(i + 1).copied().unwrap_or(0);
+            // Bit k of aligned(n) is the stone at the linear offset k + n.
+            let aligned = |n| (a >> n) | (next << (128usize - n));
+            let b: u128 = aligned(STEP);
+            let c: u128 = aligned(2 * STEP);
+            let d: u128 = aligned(3 * STEP);
+            let e: u128 = aligned(4 * STEP);
+            let four_in_a_row = a & b & c & d;
+            let inside_gap = a & e & ((b & c) | ((b | c) & d));
+            if (four_in_a_row | inside_gap) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    let words = stones.words();
+    direction::<1>(&words) || direction::<{ BOARD_SIZE - 1 }>(&words)
+        || direction::<BOARD_SIZE>(&words) || direction::<{ BOARD_SIZE + 1 }>(&words)
+}
+
 #[inline]
 fn is_forcing_kind(kind: ThreatKind) -> bool {
     (FORCING_MASK >> (kind as u16)) & 1 != 0
@@ -3458,6 +3756,95 @@ fn threat_priority(kind: ThreatKind, defending: bool) -> i32 {
 mod tests {
     use super::engine;
     use super::*;
+
+    #[test]
+    fn speed_paths_match_reference_on_edges_and_dense_positions() {
+        let mut board = Board::new();
+        let mut order: Vec<usize> = (0..NUM_CELLS).collect();
+        let mut seed = 20261201u32;
+        for i in (1..order.len()).rev() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            order.swap(i, seed as usize % (i + 1));
+        }
+        let mut state = BoardSearchState::default();
+        state.set_packed_line_windows_enabled(&board, true);
+        for (i, played) in order.into_iter().enumerate().take(NUM_CELLS * 3 / 4) {
+            state.make_move_synchronized(&mut board, played);
+            if i % 7 != 0 { continue; }
+            for side in [Stone::Black, Stone::White] {
+                let (mine, opp) = match side {
+                    Stone::Black => (&board.black, &board.white),
+                    Stone::White => (&board.white, &board.black),
+                };
+                let mut wins = Vec::new();
+                for mv in (0..NUM_CELLS).filter(|&mv| board.is_empty(mv)) {
+                    let original = classify_move_fast(&board, mv, side);
+                    let pair = engine::vct::classify_freestyle_pair(&board, mv);
+                    assert_eq!(if side == board.side_to_move { pair.0 } else { pair.1 }, original);
+                    if original == ThreatKind::Five { wins.push(mv); }
+                    let (r, c) = ((mv / BOARD_SIZE) as i32, (mv % BOARD_SIZE) as i32);
+                    let mut expected = 0;
+                    for &(dr, dc) in &DIR {
+                        for (a, b, bonus) in [(mine, opp, 200), (opp, mine, 150)] {
+                            let info = scan_line(a, b, r, c, dr, dc);
+                            if info.count == 2 && info.open_front && info.open_back { expected += bonus; }
+                        }
+                    }
+                    assert_eq!(open_two_bonus(state.packed_lines(mv).unwrap(), side), expected);
+                }
+                assert_eq!(five_completions(&board, side).collect::<Vec<_>>(), wins);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_fives_cover_every_line_and_gap() {
+        let mut board = Board::new();
+        for r in 0..BOARD_SIZE as i32 {
+            for c in 0..BOARD_SIZE as i32 {
+                for &(dr, dc) in &DIR {
+                    let inside = |x| (0..BOARD_SIZE as i32).contains(&x);
+                    if !inside(r + 4 * dr) || !inside(c + 4 * dc) { continue; }
+                    let cell = |n: i32| to_idx((r + n * dr) as usize, (c + n * dc) as usize);
+                    for gap in 0..5 {
+                        for n in (0..5).filter(|&n| n != gap) {
+                            board.side_to_move = Stone::Black;
+                            board.make_move(cell(n));
+                        }
+                        assert!(five_completions(&board, Stone::Black).any(|m| m == cell(gap)));
+                        for _ in 0..4 {
+                            board.side_to_move = Stone::White;
+                            board.undo_move();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn five_prefilter_keeps_every_four_stone_completion() {
+        assert!(!may_complete_five(&BitBoard::EMPTY));
+        for row in 0..BOARD_SIZE as i32 {
+            for col in 0..BOARD_SIZE as i32 {
+                for &(dr, dc) in &[(0, 1), (1, 0), (1, 1), (1, -1)] {
+                    let within = |n| (0..BOARD_SIZE as i32).contains(&n);
+                    if !within(row + 4 * dr) || !within(col + 4 * dc) {
+                        continue;
+                    }
+                    for gap in 0..5 {
+                        let mut stones = BitBoard::EMPTY;
+                        for step in 0..5 {
+                            if step != gap {
+                                stones.set(to_idx((row + step * dr) as usize, (col + step * dc) as usize));
+                            }
+                        }
+                        assert!(may_complete_five(&stones), "row={row} col={col} dir=({dr},{dc}) gap={gap}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn demotion_makes_preempt_three_squares_quiet() {
@@ -4312,8 +4699,14 @@ mod search_switch_tests {
                     }
                     let expected = sound_reply(&board, &mut scratch);
                     let classified = searcher.classified_candidates(&board);
+                    let (reply, win) = sound_reply_from_classified(&board, &classified);
+                    if let Some(mv) = win {
+                        board.make_move(mv);
+                        assert!(matches!(board.game_result(), GameResult::BlackWin | GameResult::WhiteWin));
+                        board.undo_move();
+                    }
                     assert_eq!(
-                        sound_reply_from_classified(&board, &classified),
+                        reply,
                         expected,
                         "{rule:?} after {:?}",
                         board.history
@@ -4355,7 +4748,7 @@ mod search_switch_tests {
         assert_eq!(sound_reply(&renju, &mut scratch), SoundReply::NotForced);
         assert_eq!(
             sound_reply_from_classified(&renju, &classified),
-            SoundReply::NotForced
+            (SoundReply::NotForced, None)
         );
     }
 

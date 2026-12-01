@@ -1,5 +1,11 @@
 # Changes
 
+## 1.6.0 (2026-12-02)
+
+* Speed up Freestyle threat classification, immediate-five checks, quiet move ordering and terminal-child search.
+* Reuse packed patterns, reversible policy tokens and affected-cell lists in the codebook evaluator.
+* Enable prior replies, forced-reply evaluation skipping, full-window retries and root beta cutoffs by default.
+
 ## 1.5.0 (2026-11-11)
 
 * Four search changes, on by default in `Searcher` and in `pbrain-figrid`:

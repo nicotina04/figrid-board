@@ -254,7 +254,8 @@ fn selected_white_167_attack_is_refuted_without_deadline_or_node_stop() {
         ..VctConfig::default()
     };
     let mut sequence = vec![ATTACK];
-    let mut tt = TransTable::with_capacity(65_536);
+    let mut tt = VctTransTable::default();
+    tt.clear_for_search();
     let mut stats = VctSearchStats::default();
     let mut scratch = VctScratch::default();
     let mut index = None;

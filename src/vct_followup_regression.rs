@@ -263,12 +263,12 @@ fn selected_and_probe(fixture: &Fixture, audited: bool) -> Value {
     board.make_move(fixture.attack);
     let saved = board.clone();
     let mut sequence = vec![fixture.attack];
-    let mut tt = TransTable::with_capacity(65_536);
     let mut stats = VctSearchStats::default();
     let mut scratch = VctScratch::default();
     let mut index = None;
     let mut audit = VctAuditLog::default();
     let proved = if audited {
+        let mut tt = TransTable::with_capacity(65_536);
         vct_and_audit(
             &mut board,
             attacker,
@@ -286,6 +286,8 @@ fn selected_and_probe(fixture: &Fixture, audited: bool) -> Value {
             &mut scratch,
         )
     } else {
+        let mut tt = VctTransTable::default();
+        tt.clear_for_search();
         vct_and(
             &mut board,
             attacker,
@@ -328,7 +330,8 @@ fn after_counter_or_probe(fixture: &Fixture) -> Value {
     board.make_move(fixture.counter);
     let saved = board.clone();
     let mut sequence = Vec::new();
-    let mut tt = TransTable::with_capacity(65_536);
+    let mut tt = VctTransTable::default();
+    tt.clear_for_search();
     let mut stats = VctSearchStats::default();
     let proved = vct_or(
         &mut board,

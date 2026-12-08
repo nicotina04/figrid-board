@@ -61,8 +61,10 @@ fn exercise<W: QuantizedCodebookAccess>(weights: &W) {
         }
         assert!(sidecar.is_synchronized(&board));
         if step % 7 == 0 {
-            baseline.materialize_for_policy(weights);
-            shared.materialize_for_policy(weights);
+            for side in [Stone::Black, Stone::White] {
+                baseline.materialize_for_policy(side, weights);
+                shared.materialize_for_policy(side, weights);
+            }
             compare_state(&baseline, &shared);
             let mv = (0..NUM_CELLS).find(|&cell| board.is_empty(cell)).unwrap();
             for color in [Stone::Black, Stone::White] {

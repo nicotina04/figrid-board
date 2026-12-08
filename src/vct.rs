@@ -32,45 +32,10 @@ use engine::pattern_table::{
     pattern_threat_after_my_play_exact5, read_window, swap_mapped_id, visit_gap_four_gaps,
     window_has_gap_four, window_has_jump_three,
 };
-use noru::trainer::SimpleRng;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-// === Zobrist hashing ===
-
-static ZOBRIST_KEYS: OnceLock<[[u64; 2]; NUM_CELLS]> = OnceLock::new();
-const ZOBRIST_SIDE_WHITE: u64 = 0x5A5A_5A5A_A5A5_A5A5;
-
-fn zobrist_keys() -> &'static [[u64; 2]; NUM_CELLS] {
-    ZOBRIST_KEYS.get_or_init(|| {
-        let mut rng = SimpleRng::new(0xDEAD_BEEF_CAFE_BABE);
-        let mut arr = [[0u64; 2]; NUM_CELLS];
-        for slot in arr.iter_mut() {
-            slot[0] = rng.next_u64();
-            slot[1] = rng.next_u64();
-        }
-        arr
-    })
-}
-
-/// 보드 상태를 Zobrist hash로 인코딩.
-fn zobrist_hash(board: &Board) -> u64 {
-    let keys = zobrist_keys();
-    let mut h = 0u64;
-    // Same XOR as scanning every cell, but over the stones only (O(stones), not O(cells)).
-    for idx in board.black.iter_ones() {
-        h ^= keys[idx][0];
-    }
-    for idx in board.white.iter_ones() {
-        h ^= keys[idx][1];
-    }
-    if board.side_to_move == Stone::White {
-        h ^= ZOBRIST_SIDE_WHITE;
-    }
-    h
-}
 
 /// TT 엔트리 — depth가 실제 탐색한 깊이보다 크거나 같을 때 재사용 가능.
 #[derive(Clone, Copy)]
@@ -90,6 +55,78 @@ enum TtResult {
 }
 
 type TransTable = HashMap<u64, TtEntry>;
+
+const VCT_TT_LEN: usize = 65_536;
+const VCT_TT_MASK: usize = VCT_TT_LEN - 1;
+
+#[derive(Clone, Copy)]
+struct VctTtSlot {
+    key: u64,
+    generation: u32,
+    depth: u32,
+    result: TtResult,
+}
+
+impl Default for VctTtSlot {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            generation: 0,
+            depth: 0,
+            result: TtResult::Fails,
+        }
+    }
+}
+
+/// Reusable fixed-size VCT transposition table with O(1) generation invalidation.
+#[derive(Default)]
+pub(crate) struct VctTransTable {
+    slots: Vec<VctTtSlot>,
+    generation: u32,
+}
+
+impl VctTransTable {
+    pub(crate) fn clear_for_search(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.resize(VCT_TT_LEN, VctTtSlot::default());
+            self.generation = 1;
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for slot in &mut self.slots {
+                slot.generation = 0;
+            }
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn get(&self, hash: u64) -> Option<TtEntry> {
+        let slot = &self.slots[(hash as usize) & VCT_TT_MASK];
+        if slot.generation == self.generation && slot.key == hash {
+            Some(TtEntry {
+                depth: slot.depth,
+                result: slot.result,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u64, entry: TtEntry) {
+        let slot = &mut self.slots[(hash as usize) & VCT_TT_MASK];
+        if slot.generation != self.generation || slot.key == hash || entry.depth >= slot.depth {
+            *slot = VctTtSlot {
+                key: hash,
+                generation: self.generation,
+                depth: entry.depth,
+                result: entry.result,
+            };
+        }
+    }
+}
 
 /// 단일 방향에서 특정 돌이 만드는 패턴 등급.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -368,21 +405,95 @@ fn combined_threat(counts: u16) -> ThreatKind {
     else { ThreatKind::None }
 }
 
-pub(crate) fn classify_freestyle_pair(board: &Board, mv: Move) -> (ThreatKind, ThreatKind) {
+#[inline]
+fn freestyle_color_counts_from_packed(packed: u32, mine: u32) -> u32 {
+    let mut count = 1u32;
+    let mut open_ends = 0u32;
+    let mut shift = 8i32;
+    while shift >= 0 {
+        let cell = (packed >> shift) & 0b11;
+        if cell == mine {
+            count += 1;
+        } else {
+            if cell == 0 {
+                open_ends += 1;
+            }
+            break;
+        }
+        shift -= 2;
+    }
+    let mut shift = 12u32;
+    while shift <= 20 {
+        let cell = (packed >> shift) & 0b11;
+        if cell == mine {
+            count += 1;
+        } else {
+            if cell == 0 {
+                open_ends += 1;
+            }
+            break;
+        }
+        shift += 2;
+    }
+    if count >= 5 {
+        1 << 9
+    } else if count == 4 {
+        if open_ends == 2 {
+            1 << 6
+        } else if open_ends == 1 {
+            1 << 3
+        } else {
+            0
+        }
+    } else if count == 3 && open_ends == 2 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn freestyle_pair_counts_from_packed(packed: u32) -> u32 {
+    freestyle_color_counts_from_packed(packed, 1)
+        | (freestyle_color_counts_from_packed(packed, 2) << 16)
+}
+
+pub(crate) fn classify_freestyle_pair(
+    board: &Board,
+    mv: Move,
+    packed_windows: Option<&[u32; 4]>,
+) -> (ThreatKind, ThreatKind) {
     use engine::pattern_table::PATTERN_NUM_IDS;
     static TABLE: OnceLock<[u32; PATTERN_NUM_IDS]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|id| {
+            let pid = id as u16;
+            let black = threat_counts(pattern_threat_after_my_play(pid));
+            let white = threat_counts(pattern_threat_after_my_play(swap_mapped_id(pid)));
+            black | (white << 16)
+        })
+    });
     let ids = board.line_pattern_ids[mv];
     let side = board.side_to_move;
-    if ids.contains(&PATTERN_RARE_ID) {
-        return (classify_move_fast(board, mv, side), classify_move_fast(board, mv, side.opponent()));
-    }
-    let table = TABLE.get_or_init(|| std::array::from_fn(|id| {
-        let pid = id as u16;
-        let black = threat_counts(pattern_threat_after_my_play(pid));
-        let white = threat_counts(pattern_threat_after_my_play(swap_mapped_id(pid)));
-        black | (white << 16)
-    }));
-    let counts: u32 = ids.into_iter().map(|id| table[id as usize]).sum();
+    let counts: u32 = if !ids.contains(&PATTERN_RARE_ID) {
+        ids.into_iter().map(|id| table[id as usize]).sum()
+    } else if let Some(packed) = packed_windows {
+        let mut sum = 0u32;
+        for dir in 0..4 {
+            let id = ids[dir];
+            sum += if id != PATTERN_RARE_ID {
+                table[id as usize]
+            } else {
+                freestyle_pair_counts_from_packed(packed[dir])
+            };
+        }
+        sum
+    } else {
+        return (
+            classify_move_fast(board, mv, side),
+            classify_move_fast(board, mv, side.opponent()),
+        );
+    };
     let black = combined_threat(counts as u16);
     let white = combined_threat((counts >> 16) as u16);
     match side {
@@ -679,7 +790,7 @@ fn gap_four_attack_enabled(flags: &VctJumpThreeFlags, or_level: u32) -> bool {
 }
 
 #[derive(Default)]
-struct VctScratch {
+pub(crate) struct VctScratch {
     attack_pool: Vec<Vec<(Move, ThreatKind)>>,
     defense_pool: Vec<Vec<Move>>,
 }
@@ -1285,17 +1396,55 @@ pub fn search_vct_exact(
     let mut flags = cfg.jump_three_flags();
     flags.five_only_terminal = true;
     flags.root_move = root_move;
-    search_vct_with_flags(board, cfg, flags, None)
+    let mut tt = VctTransTable::default();
+    let mut scratch = VctScratch::default();
+    search_vct_with_flags(board, cfg, flags, None, &mut tt, &mut scratch)
 }
 
 /// Search entry used by the main engine when it owns a search-local board
 /// sidecar. Public VCT callers keep the legacy `Board`-only API.
+#[cfg(test)]
 pub(crate) fn search_vct_with_board_search_state(
     board: &mut Board,
     cfg: &VctConfig,
     board_search_state: &mut BoardSearchState,
 ) -> Option<Vec<Move>> {
-    search_vct_with_stats_internal(board, cfg, Some(board_search_state)).sequence
+    let mut tt = VctTransTable::default();
+    let mut scratch = VctScratch::default();
+    search_vct_with_board_search_state_and_cache(
+        board,
+        cfg,
+        board_search_state,
+        &mut tt,
+        &mut scratch,
+    )
+}
+
+pub(crate) fn search_vct_with_board_search_state_and_cache(
+    board: &mut Board,
+    cfg: &VctConfig,
+    board_search_state: &mut BoardSearchState,
+    tt: &mut VctTransTable,
+    scratch: &mut VctScratch,
+) -> Option<Vec<Move>> {
+    search_vct_with_flags(
+        board,
+        cfg,
+        cfg.jump_three_flags(),
+        Some(board_search_state),
+        tt,
+        scratch,
+    )
+    .sequence
+}
+
+pub(crate) fn search_vct_with_cache(
+    board: &mut Board,
+    cfg: &VctConfig,
+    tt: &mut VctTransTable,
+    scratch: &mut VctScratch,
+) -> Option<Vec<Move>> {
+    search_vct_with_flags(board, cfg, cfg.jump_three_flags(), None, tt, scratch).sequence
 }
 
 fn search_vct_with_stats_internal(
@@ -1303,7 +1452,16 @@ fn search_vct_with_stats_internal(
     cfg: &VctConfig,
     board_search_state: Option<&mut BoardSearchState>,
 ) -> VctSearchResult {
-    search_vct_with_flags(board, cfg, cfg.jump_three_flags(), board_search_state)
+    let mut tt = VctTransTable::default();
+    let mut scratch = VctScratch::default();
+    search_vct_with_flags(
+        board,
+        cfg,
+        cfg.jump_three_flags(),
+        board_search_state,
+        &mut tt,
+        &mut scratch,
+    )
 }
 
 fn search_vct_with_flags(
@@ -1311,14 +1469,15 @@ fn search_vct_with_flags(
     cfg: &VctConfig,
     flags: VctJumpThreeFlags,
     mut board_search_state: Option<&mut BoardSearchState>,
+    tt: &mut VctTransTable,
+    scratch: &mut VctScratch,
 ) -> VctSearchResult {
     let deadline = cfg.time_budget.map(|d| Instant::now() + d);
     let attacker = board.side_to_move;
     let mut sequence = Vec::with_capacity(cfg.max_depth as usize * 2);
-    let mut tt: TransTable = HashMap::with_capacity(65536);
+    tt.clear_for_search();
     let mut stats = VctSearchStats::default();
     stats.profile_enabled = cfg.profile;
-    let mut scratch = VctScratch::default();
     let mut threat_index = if flags.use_threat_index && flags.use_fast_classify {
         Some(VctThreatIndex::new(board))
     } else {
@@ -1335,9 +1494,9 @@ fn search_vct_with_flags(
         &mut board_search_state,
         &mut threat_index,
         &mut sequence,
-        &mut tt,
+        tt,
         &mut stats,
-        &mut scratch,
+        scratch,
     );
     VctSearchResult {
         sequence: if hit { Some(sequence) } else { None },
@@ -1445,7 +1604,7 @@ fn vct_or(
     board_search_state: &mut Option<&mut BoardSearchState>,
     threat_index: &mut Option<VctThreatIndex>,
     sequence: &mut Vec<Move>,
-    tt: &mut TransTable,
+    tt: &mut VctTransTable,
     stats: &mut VctSearchStats,
     scratch: &mut VctScratch,
 ) -> bool {
@@ -1465,13 +1624,13 @@ fn vct_or(
 
     // TT 조회 — 같은 깊이 이상으로 탐색된 결과가 있으면 재사용.
     let start = profile_start(stats);
-    let hash = zobrist_hash(board);
+    let hash = board.zobrist;
     if let Some(start) = start {
         stats.profile.tt_hash_calls += 1;
         stats.profile.tt_hash_ns += start.elapsed().as_nanos();
     }
     let start = profile_start(stats);
-    let tt_entry = tt.get(&hash).copied();
+    let tt_entry = tt.get(hash);
     if let Some(start) = start {
         stats.profile.tt_get_calls += 1;
         stats.profile.tt_get_ns += start.elapsed().as_nanos();
@@ -1679,7 +1838,7 @@ fn vct_and(
     board_search_state: &mut Option<&mut BoardSearchState>,
     threat_index: &mut Option<VctThreatIndex>,
     sequence: &mut Vec<Move>,
-    tt: &mut TransTable,
+    tt: &mut VctTransTable,
     stats: &mut VctSearchStats,
     scratch: &mut VctScratch,
 ) -> bool {
@@ -1833,7 +1992,7 @@ fn vct_or_audit(
     debug_assert_eq!(board.side_to_move, attacker);
 
     let start = profile_start(stats);
-    let hash = zobrist_hash(board);
+    let hash = board.zobrist;
     if let Some(start) = start {
         stats.profile.tt_hash_calls += 1;
         stats.profile.tt_hash_ns += start.elapsed().as_nanos();
@@ -2959,6 +3118,40 @@ mod tests {
         let k2 = classify_move(&board.black, &board.white, to_idx(7, 7), false);
         assert_eq!(k1, ThreatKind::Five, "(7,2) should complete Five");
         assert_eq!(k2, ThreatKind::Five, "(7,7) should complete Five");
+    }
+
+    #[test]
+    fn classify_freestyle_pair_rare_packed_matches_classify_move_fast() {
+        let mut board = Board::new();
+        let mut state = BoardSearchState::new();
+        state.set_packed_line_windows_enabled(&board, true);
+        let mut rng = SimpleRng::new(0xC1A5_51F7_2026_1208);
+        let mut saw_rare_counts = [0usize; 5];
+        for step in 0..(NUM_CELLS * 2 / 3) {
+            let empty: Vec<Move> = (0..NUM_CELLS).filter(|&c| board.is_empty(c)).collect();
+            let mv = empty[(rng.next_u64() as usize) % empty.len()];
+            state.make_move_synchronized(&mut board, mv);
+            if step % 9 == 0 {
+                let side = board.side_to_move;
+                for &cell in &empty {
+                    if !board.is_empty(cell) {
+                        continue;
+                    }
+                    let rare_dirs = board.line_pattern_ids[cell]
+                        .iter()
+                        .filter(|&&id| id == PATTERN_RARE_ID)
+                        .count();
+                    saw_rare_counts[rare_dirs] += 1;
+                    let expected = (
+                        classify_move_fast(&board, cell, side),
+                        classify_move_fast(&board, cell, side.opponent()),
+                    );
+                    let got = classify_freestyle_pair(&board, cell, state.packed_lines(cell));
+                    assert_eq!(got, expected, "cell={cell} rare_dirs={rare_dirs}");
+                }
+            }
+        }
+        assert!(saw_rare_counts[1] > 0, "expected at least one 1-rare cell");
     }
 
     #[test]

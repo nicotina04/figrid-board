@@ -19,11 +19,10 @@ use engine::eval::IncrementalEval;
 use engine::factored_codebook::FactoredQuantizedCodebookWeights;
 use engine::heuristic::{DIR, scan_line};
 use engine::policy_move::PolicyMove;
-use engine::threat_field::{IncrementalThreatField, ThreatFieldUpdateMode};
 use engine::transposition::{Bound, TranspositionTable, TtStats};
 use engine::vct::{
-    THREAT_KIND_COUNT, ThreatKind, VctConfig, classify_move_fast, search_vct,
-    search_vct_with_board_search_state,
+    THREAT_KIND_COUNT, ThreatKind, VctConfig, VctScratch, VctTransTable, classify_move_fast,
+    search_vct_with_board_search_state_and_cache, search_vct_with_cache,
 };
 #[cfg(feature = "codebook-eval")]
 use engine::white_root_order::WhiteRootOrder;
@@ -293,13 +292,6 @@ fn config_summary(forced_restriction: bool, searcher_switches: &str) -> Result<S
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchThreatFieldMode {
-    Off,
-    Eager,
-    Lazy,
-}
-
 #[cfg(feature = "codebook-eval")]
 const DEFAULT_CODEBOOK_EVAL_SCALE: f32 = 15.720162;
 
@@ -468,6 +460,7 @@ pub struct EvalStateStepProfile {
     pub pop_calls: u64,
 }
 
+#[cfg(feature = "codebook-eval")]
 impl EvalStateStepProfile {
     #[inline]
     pub(crate) fn start(profile_enabled: bool) -> Option<Instant> {
@@ -602,22 +595,6 @@ pub struct SearchShapeStats {
     pub tt_probes: u64,
     pub tt_hits: u64,
     pub tt_cutoffs: u64,
-}
-
-#[inline]
-fn move_picker_dirty_hist_bucket(dirty_cells: u32) -> usize {
-    match dirty_cells {
-        0 => 0,
-        1..=16 => 1,
-        17..=32 => 2,
-        33..=64 => 3,
-        65..=96 => 4,
-        97..=128 => 5,
-        129..=160 => 6,
-        161..=192 => 7,
-        193..=224 => 8,
-        _ => 9,
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -778,11 +755,23 @@ trait SearchEvalState {
     fn eval(&mut self, board: &Board, profile_enabled: bool) -> (i32, EvalStateStepProfile);
     /// Per-move policy: materialise the leaf evaluator for policy inputs. False when the evaluator cannot supply
     /// inputs for a model over `codebook_dim`-dimensional full-vocabulary embeddings.
-    fn policy_move_prepare(&mut self, _codebook_dim: usize) -> bool {
+    fn policy_move_prepare(&mut self, _color: Stone, _codebook_dim: usize) -> bool {
         false
     }
     /// Per-move policy inputs of an empty cell (see [`PolicyMove`]).
     fn policy_move_inputs(&self, _board: &Board, _cell: usize, _out: &mut [f32]) {}
+    /// Score a quiet empty cell directly, avoiding temporary input/hidden heap allocations when specialized.
+    fn score_policy_quiet(
+        &self,
+        board: &Board,
+        cell: usize,
+        model: &PolicyMove,
+        input_buf: &mut Vec<f32>,
+        hidden_buf: &mut Vec<f32>,
+    ) -> f32 {
+        self.policy_move_inputs(board, cell, input_buf);
+        model.score(input_buf, hidden_buf)
+    }
     /// Reverse futility margin per remaining ply in this evaluator's units; `None` where none has been set, which
     /// leaves the evaluator out of that pruning.
     const REVERSE_FUTILITY_MARGIN: Option<i32> = None;
@@ -927,17 +916,35 @@ impl<W: QuantizedCodebookAccess> SearchEvalState for QuantizedCodebookEvalState<
             .pop_move_profiled_with_access(self.weights, profile_enabled)
     }
 
-    fn policy_move_prepare(&mut self, codebook_dim: usize) -> bool {
+    fn policy_move_prepare(&mut self, color: Stone, codebook_dim: usize) -> bool {
         if self.weights.dim() != codebook_dim || !self.weights.is_full_vocab() {
             return false;
         }
-        self.inc.materialize_for_policy(self.weights);
+        self.inc.materialize_for_policy(color, self.weights);
         true
     }
 
     fn policy_move_inputs(&self, board: &Board, cell: usize, out: &mut [f32]) {
         self.inc
             .policy_move_inputs_with_access(board, self.weights, cell, 0, 0, out);
+    }
+
+    fn score_policy_quiet(
+        &self,
+        board: &Board,
+        cell: usize,
+        model: &PolicyMove,
+        input_buf: &mut Vec<f32>,
+        hidden_buf: &mut Vec<f32>,
+    ) -> f32 {
+        self.inc.score_policy_quiet_with_access(
+            board,
+            self.weights,
+            cell,
+            model,
+            input_buf,
+            hidden_buf,
+        )
     }
 
     fn eval(&mut self, board: &Board, profile_enabled: bool) -> (i32, EvalStateStepProfile) {
@@ -981,6 +988,51 @@ impl WhiteRootOrderCache {
     }
 }
 
+#[derive(Default)]
+struct PlyScratch {
+    cand_scratch: Vec<Move>,
+    classified: Vec<ClassifiedMove>,
+    fallback_classified: Vec<ClassifiedMove>,
+    packed: Vec<u64>,
+    moves: Vec<(Move, bool)>,
+    quiets_tried: Vec<Move>,
+}
+
+impl PlyScratch {
+    fn preallocated() -> Self {
+        Self {
+            cand_scratch: Vec::with_capacity(64),
+            classified: Vec::with_capacity(64),
+            fallback_classified: Vec::with_capacity(64),
+            packed: Vec::with_capacity(64),
+            moves: Vec::with_capacity(64),
+            quiets_tried: Vec::with_capacity(64),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QSearchScratch {
+    candidates: Vec<Move>,
+    kinds: Vec<(ThreatKind, ThreatKind)>,
+    forcing: Vec<(Move, i32)>,
+}
+
+impl QSearchScratch {
+    fn preallocated() -> Self {
+        Self {
+            candidates: Vec::with_capacity(64),
+            kinds: Vec::with_capacity(64),
+            forcing: Vec::with_capacity(16),
+        }
+    }
+}
+
+struct AlphaBetaOutcome {
+    observed: Option<usize>,
+    early_score: Option<i32>,
+}
+
 pub struct Searcher {
     pub nodes: u64,
     /// TT cutoff ?????????용맧硅 ??probe()?????????ル??????遺얘턁???????꿔꺂????釉먯춱?entry???????ル??? depth/bound ???汝뷴젆?琉??誘↔덱?????????????源낅???    /// ????븐뼐????傭?끆?????Β?ｊ콞?轅붽틓?????⑸걦???score ?????獄쏅챶留덌┼?????????????????용맧硅. TT ??????????????????븐뼐???????????????????븐뼐????????
@@ -1004,10 +1056,6 @@ pub struct Searcher {
     /// search ???遺얘턁??????????????????⑤벡瑜??????耀붾굝????????iterative deepening ???????롮쾸?椰???iteration?????    /// ?????????대첐??iteration??PV/cutoff ???遺얘턁?????????????????ル탛????????耀붾굝???????????
     tt: TranspositionTable,
     profile: SearchProfile,
-    threat_field_mode: SearchThreatFieldMode,
-    stress_threat_field: bool,
-    use_move_picker: bool,
-    use_tail_threat_materialize: bool,
     /// Enable the incremental candidate frontier only after root VCT has
     /// failed, so VCT nodes that do not consume it pay no maintenance.
     use_candidate_frontier: bool,
@@ -1035,7 +1083,6 @@ pub struct Searcher {
     /// Per-search incremental state. It is rebuilt at the root and dropped
     /// before returning so protocol moves cannot leave it stale.
     board_search_state: Option<BoardSearchState>,
-    move_picker_stats: MovePickerStats,
     shape_stats: SearchShapeStats,
     /// Per-move policy model, and per ply: the current node's quiet-move logits and whether it was scored.
     policy_move: Option<Arc<PolicyMove>>,
@@ -1050,7 +1097,6 @@ pub struct Searcher {
     stop_flag: Option<Arc<AtomicBool>>,
     progress: Option<ProgressCallback>,
     search_started: Instant,
-    threat_field: Option<IncrementalThreatField>,
     #[cfg(feature = "codebook-eval")]
     white_root_order: Option<WhiteRootOrder>,
     #[cfg(feature = "codebook-eval")]
@@ -1081,6 +1127,10 @@ pub struct Searcher {
     /// P4-R0 forced-node census. Counting only; never affects search output.
     pub census: engine::p4r0_census::ForcedCensus,
     census_scratch: Vec<engine::board::Move>,
+    ply_scratch: Vec<PlyScratch>,
+    qsearch_scratch: Vec<QSearchScratch>,
+    vct_tt: VctTransTable,
+    vct_scratch: VctScratch,
 }
 
 impl Searcher {
@@ -1099,13 +1149,6 @@ impl Searcher {
             node_limit_hit: false,
             tt: TranspositionTable::new(TT_BUCKET_BITS),
             profile: SearchProfile::default(),
-            // RQ595 threat-field / staged move-picker stack: OFF by default,
-            // reachable only through the setters (rq582 profiling bin).
-            threat_field_mode: SearchThreatFieldMode::Off,
-            stress_threat_field: false,
-            threat_field: None,
-            use_move_picker: false,
-            use_tail_threat_materialize: false,
             use_candidate_frontier: false,
             use_packed_line_windows: false,
             use_shared_codebook_patterns: false,
@@ -1118,7 +1161,6 @@ impl Searcher {
             #[cfg(feature = "codebook-eval")]
             codebook_eval_scale_override: None,
             board_search_state: None,
-            move_picker_stats: MovePickerStats::default(),
             shape_stats: SearchShapeStats::default(),
             policy_move: None,
             policy_logits: vec![[0.0; NUM_CELLS]; 64],
@@ -1152,6 +1194,10 @@ impl Searcher {
             use_reverse_futility: true,
             census: engine::p4r0_census::ForcedCensus::default(),
             census_scratch: Vec::with_capacity(16),
+            ply_scratch: (0..64).map(|_| PlyScratch::preallocated()).collect(),
+            qsearch_scratch: (0..8).map(|_| QSearchScratch::preallocated()).collect(),
+            vct_tt: VctTransTable::default(),
+            vct_scratch: VctScratch::default(),
         }
     }
 
@@ -1198,7 +1244,7 @@ impl Searcher {
     }
 
     pub fn move_picker_stats(&self) -> MovePickerStats {
-        self.move_picker_stats
+        MovePickerStats::default()
     }
 
     pub fn search_shape_stats(&self) -> SearchShapeStats {
@@ -1207,31 +1253,11 @@ impl Searcher {
         stats
     }
 
-    pub fn set_use_threat_field(&mut self, enabled: bool) {
-        self.threat_field_mode = if enabled {
-            SearchThreatFieldMode::Eager
-        } else {
-            SearchThreatFieldMode::Off
-        };
-        if !enabled {
-            self.threat_field = None;
-        }
-    }
+    pub fn set_use_threat_field(&mut self, _enabled: bool) {}
 
-    pub fn set_use_lazy_threat_field(&mut self, enabled: bool) {
-        self.threat_field_mode = if enabled {
-            SearchThreatFieldMode::Lazy
-        } else {
-            SearchThreatFieldMode::Off
-        };
-        if !enabled {
-            self.threat_field = None;
-        }
-    }
+    pub fn set_use_lazy_threat_field(&mut self, _enabled: bool) {}
 
-    pub fn set_stress_threat_field(&mut self, enabled: bool) {
-        self.stress_threat_field = enabled;
-    }
+    pub fn set_stress_threat_field(&mut self, _enabled: bool) {}
 
     /// Enable the sound forced-reply restriction (P4-R1): at nodes where
     /// the opponent threatens an immediate five, search only the reply the
@@ -1368,21 +1394,9 @@ impl Searcher {
         self.node_limit_hit
     }
 
-    pub fn set_use_move_picker(&mut self, enabled: bool) {
-        self.use_move_picker = enabled;
-        if enabled && self.threat_field_mode == SearchThreatFieldMode::Off {
-            // The staged picker consumes L1 threat sources. Default to the
-            // already accepted lazy field when callers only toggle the picker.
-            self.threat_field_mode = SearchThreatFieldMode::Lazy;
-        }
-    }
+    pub fn set_use_move_picker(&mut self, _enabled: bool) {}
 
-    pub fn set_use_tail_threat_materialize(&mut self, enabled: bool) {
-        self.use_tail_threat_materialize = enabled;
-        if enabled {
-            self.set_use_move_picker(true);
-        }
-    }
+    pub fn set_use_tail_threat_materialize(&mut self, _enabled: bool) {}
 
     /// Per-move policy for quiet moves (off by default; `pbrain-figrid` enables the embedded model). At nodes with at
     /// least two remaining plies, every quiet legal move is scored from the codebook evaluator's state; quiet moves are
@@ -1568,20 +1582,97 @@ impl Searcher {
     }
 
     #[inline]
-    fn board_candidate_moves(&self, board: &Board) -> Vec<Move> {
-        let mut moves = self.board_search_state.as_ref().map_or_else(
-            || board.candidate_moves(),
-            |state| state.candidate_moves_synchronized(board),
-        );
+    fn board_candidate_moves_into(&self, board: &Board, out: &mut Vec<Move>) {
+        if let Some(state) = self.board_search_state.as_ref() {
+            state.candidate_moves_into_synchronized(board, out);
+        } else {
+            board.candidate_moves_into(out);
+        }
         // Renju: black never plays a forbidden point. Status is non-local, so filter after enumeration.
         if board.side_to_move_has_forbidden_points() {
-            moves.retain(|&mv| !board.is_forbidden_for_side_to_move(mv));
+            out.retain(|&mv| !board.is_forbidden_for_side_to_move(mv));
         }
+    }
+
+    #[inline]
+    fn is_candidate_move(&self, board: &Board, mv: Move) -> bool {
+        if let Some(state) = self.board_search_state.as_ref() {
+            state.contains_candidate_synchronized(board, mv)
+        } else if mv >= NUM_CELLS {
+            false
+        } else if board.move_count == 0 {
+            mv == engine::board::to_idx(BOARD_SIZE / 2, BOARD_SIZE / 2)
+        } else {
+            board.is_radius2_candidate(mv)
+                && (!board.side_to_move_has_forbidden_points()
+                    || !board.is_forbidden_for_side_to_move(mv))
+        }
+    }
+
+    #[inline]
+    fn board_has_any_five_completion(&self, board: &Board) -> bool {
+        let (my, opp) = match board.side_to_move {
+            Stone::Black => (&board.black, &board.white),
+            Stone::White => (&board.white, &board.black),
+        };
+        (may_complete_five(my) && five_completions(board, board.side_to_move).next().is_some())
+            || (may_complete_five(opp)
+                && five_completions(board, board.side_to_move.opponent())
+                    .next()
+                    .is_some())
+    }
+
+    #[inline]
+    fn move_is_forcing(&self, my_kind: ThreatKind, opp_kind: ThreatKind) -> bool {
+        let mut is_forcing = is_forcing_kind(my_kind) || is_forcing_kind(opp_kind);
+        if is_forcing && self.demote_preempt_three && is_preempt_three(my_kind, opp_kind) {
+            is_forcing = false;
+        }
+        is_forcing
+    }
+
+    #[inline]
+    fn take_ply_scratch(&mut self, ply: usize) -> PlyScratch {
+        if ply < self.ply_scratch.len() {
+            std::mem::take(&mut self.ply_scratch[ply])
+        } else {
+            PlyScratch::preallocated()
+        }
+    }
+
+    #[inline]
+    fn return_ply_scratch(&mut self, ply: usize, scratch: PlyScratch) {
+        if ply < self.ply_scratch.len() {
+            self.ply_scratch[ply] = scratch;
+        }
+    }
+
+    #[inline]
+    fn take_q_scratch(&mut self, qply: usize) -> QSearchScratch {
+        if qply < self.qsearch_scratch.len() {
+            std::mem::take(&mut self.qsearch_scratch[qply])
+        } else {
+            QSearchScratch::preallocated()
+        }
+    }
+
+    #[inline]
+    fn return_q_scratch(&mut self, qply: usize, scratch: QSearchScratch) {
+        if qply < self.qsearch_scratch.len() {
+            self.qsearch_scratch[qply] = scratch;
+        }
+    }
+
+    #[cfg(feature = "codebook-eval")]
+    #[inline]
+    fn board_candidate_moves(&self, board: &Board) -> Vec<Move> {
+        let mut moves = Vec::with_capacity(64);
+        self.board_candidate_moves_into(board, &mut moves);
         moves
     }
     #[inline]
     pub fn use_threat_field(&self) -> bool {
-        self.threat_field_mode != SearchThreatFieldMode::Off
+        false
     }
 
     #[inline]
@@ -1592,46 +1683,6 @@ impl Searcher {
     #[inline]
     fn profile_add(&mut self, bucket: SearchProfileBucket, started_at: Option<Instant>) {
         self.profile.add(bucket, started_at);
-    }
-
-    fn reset_threat_field(&mut self, board: &Board) {
-        match self.threat_field_mode {
-            SearchThreatFieldMode::Off => {
-                self.threat_field = None;
-            }
-            SearchThreatFieldMode::Eager | SearchThreatFieldMode::Lazy => {
-                let mode = match self.threat_field_mode {
-                    SearchThreatFieldMode::Eager => ThreatFieldUpdateMode::Eager,
-                    SearchThreatFieldMode::Lazy => ThreatFieldUpdateMode::Lazy,
-                    SearchThreatFieldMode::Off => unreachable!(),
-                };
-                self.threat_field = Some(IncrementalThreatField::with_mode(board, mode));
-            }
-        }
-    }
-
-    #[inline]
-    fn push_threat_field(&mut self, board: &Board, mv: Move) {
-        if let Some(field) = self.threat_field.as_mut() {
-            field.push_move(board, mv);
-        }
-    }
-
-    #[inline]
-    fn pop_threat_field(&mut self, board: &Board) {
-        if let Some(field) = self.threat_field.as_mut() {
-            field.pop_move(board);
-        }
-    }
-
-    #[inline]
-    fn stress_threat_field_query(&mut self, board: &Board) {
-        if self.stress_threat_field {
-            if let Some(field) = self.threat_field.as_mut() {
-                let _ = field.immediate_five(board, Stone::Black);
-                let _ = field.immediate_five(board, Stone::White);
-            }
-        }
     }
 
     /// `tt_context` identifies what this search's table entries are computed for; `None` for a search that never
@@ -1660,8 +1711,6 @@ impl Searcher {
         }
         self.tt_context = if self.keep_tt { tt_context } else { None };
         self.profile.reset(search_profile_enabled());
-        self.threat_field = None;
-        self.move_picker_stats = MovePickerStats::default();
         self.shape_stats = SearchShapeStats::default();
         #[cfg(feature = "codebook-eval")]
         {
@@ -1851,13 +1900,19 @@ impl Searcher {
             profile: false,
             use_reach_mask: true,
             use_fast_immediate_five: false,
-            use_vct_scratch_buffers: false,
+            use_vct_scratch_buffers: true,
         };
         let profile_start = self.profile_start();
         let seq = if let Some(state) = self.board_search_state.as_mut() {
-            search_vct_with_board_search_state(board, &vct_cfg, state)
+            search_vct_with_board_search_state_and_cache(
+                board,
+                &vct_cfg,
+                state,
+                &mut self.vct_tt,
+                &mut self.vct_scratch,
+            )
         } else {
-            search_vct(board, &vct_cfg)
+            search_vct_with_cache(board, &vct_cfg, &mut self.vct_tt, &mut self.vct_scratch)
         };
         self.profile_add(SearchProfileBucket::RootVct, profile_start);
         if let Some(seq) = seq {
@@ -1882,7 +1937,6 @@ impl Searcher {
         inc: &mut E,
         max_depth: u32,
     ) -> SearchResult {
-        self.reset_threat_field(board);
         if self.prior_reply {
             self.root_child_replies.fill([u16::MAX; 2]);
         }
@@ -2145,8 +2199,19 @@ impl Searcher {
 
         // Root occupancy and policy inputs stay fixed throughout iterative deepening.
         // History, killers and the previous PV can change, so always redo the ordering.
+        let mut root_cand_scratch = Vec::new();
+        let mut root_fallback_classified = Vec::new();
         if root_classes.is_none() || !self.policy_valid[0] {
-            self.prepare_policy_move(board, inc, 0, depth, root_classes);
+            self.prepare_policy_move(
+                board,
+                inc,
+                0,
+                depth,
+                root_classes,
+                true,
+                &mut root_cand_scratch,
+                &mut root_fallback_classified,
+            );
         }
         let profile_start = self.profile_start();
         let mut moves = match root_classes {
@@ -2178,8 +2243,6 @@ impl Searcher {
             let profile_start = self.profile_start();
             self.make_board_move(board, mv);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.push_threat_field(board, mv);
-            self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
             let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
@@ -2220,7 +2283,6 @@ impl Searcher {
             let profile_start = self.profile_start();
             self.undo_board_move(board);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.pop_threat_field(board);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
 
             if self.aborted {
@@ -2250,7 +2312,7 @@ impl Searcher {
         inc: &mut E,
         depth: u32,
         ply: usize,
-        mut alpha: i32,
+        alpha: i32,
         beta: i32,
     ) -> i32 {
         let qsearch_profile_start = self.profile_start();
@@ -2344,256 +2406,29 @@ impl Searcher {
             depth
         };
 
-        let mut best_score = -INF;
-        let mut best_move_at_node: Option<Move> = None;
-        let side = board.side_to_move as usize;
-
-        // Continuation-history context: read the moves played to reach this
-        // node BEFORE the loop starts making/undoing moves. `prev1` is the
-        // immediate parent move; `prev2` is the move played two plies ago.
-        // When the table indices are absent (root and ply 1) the updates and
-        // reads simply skip the corresponding table.
-        let prev1: Option<Move> = board.history.last().copied();
-        let prev2: Option<Move> = if board.history.len() >= 2 {
-            Some(board.history[board.history.len() - 2])
-        } else {
-            None
+        let mut ns = self.take_ply_scratch(ply);
+        let outcome = self.alpha_beta_body(
+            board,
+            weights,
+            inc,
+            depth,
+            ply,
+            alpha,
+            beta,
+            tt_move,
+            is_pv,
+            &mut ns,
+        );
+        self.return_ply_scratch(ply, ns);
+        let Some((best_score, searched_moves, best_move_at_node, census_forced)) = outcome else {
+            return 0;
         };
-
-        // Quiet (non-forcing) moves tried before a beta-cutoff in this node;
-        // they receive negative bonuses on cutoff to discourage futures from
-        // ordering them above the actual cutter.
-        let mut quiets_tried: Vec<Move> = Vec::new();
-
-        // PVS + Threat-gated LMR:
-        // order_moves[0] = PV ???? ??full window ?????
-        // ???????꾩룆梨띰쭕??????븐뼐???????????븐뼔??????????null-window???????????????fail-high??full re-search.
-        // LMR ??????熬곣몿???: ??PV / ??killer / ??forcing ??????reduction r ply ??????ш끽踰椰???????????        // ??????⑤벡瑜??꿔꺂?????? ??????ш끽踰椰????????????耀붾굝???????alpha ??????⑤슢堉??곕????轅붽틓?????獒뺣폍??full depth??????? tier ???????????????gating????????        // ???????ル????????뀀맩鍮??????룸챶猷??????? reduce??? ?????關?쒎첎?嫄??怨룻돫?? horizon effect ???.
-        let mut searched_moves = 0usize;
-        // P4-R0 census: classify this node before any move is tried.
-        let census_forced = if self.census.enabled {
-            self.census.observe_node(board, &mut self.census_scratch)
-        } else {
-            None
-        };
-
-        // === P4-R1: sound forced-reply restriction ===
-        // Where the opponent already threatens an immediate five, the rules fix
-        // the non-losing reply set: our own five if we have one, else the single
-        // completing cell, else the node is lost. Restricting to it is a theorem
-        // rather than a heuristic, which is what separates this from the naive
-        // LMR that reduced forcing moves and cost -43%p.
-        //
-        // Outside the staged move picker every candidate is generated once, with its threat class for both sides;
-        // this restriction, reverse futility, the move policy and the ordering all read that one list.
-        let staged = self.use_move_picker && ply > 0;
-        let mut classified: Vec<ClassifiedMove> = Vec::new();
-        if !staged {
-            let profile_start = self.profile_start();
-            classified = self.classified_candidates(board);
-            self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
+        if let Some(early) = census_forced.early_score {
+            return early;
         }
-        let mut forced_only: Option<Move> = None;
-        let mut known_win = None;
-        if self.use_forced_restriction {
-            use engine::p4r0_census::SoundReply;
-            let reply = if staged {
-                engine::p4r0_census::sound_reply(board, &mut self.census_scratch)
-            } else {
-                let (reply, win) = sound_reply_from_classified(board, &classified);
-                known_win = win;
-                reply
-            };
-            match reply {
-                SoundReply::NotForced => {}
-                SoundReply::WinNow(mv) => {
-                    known_win = Some(mv);
-                    forced_only = Some(mv);
-                }
-                SoundReply::OnlyBlock(mv) => forced_only = Some(mv),
-                SoundReply::Lost => {
-                    // We reply, they complete five: the loss is exactly two plies out.
-                    return -(WIN_SCORE - (ply as i32 + 2));
-                }
-            }
-        }
-        if let Some(only) = forced_only {
-            let _ = self.search_alpha_beta_child(
-                board,
-                weights,
-                inc,
-                depth,
-                ply,
-                searched_moves,
-                only,
-                true,
-                known_win == Some(only),
-                is_pv,
-                &mut alpha,
-                beta,
-                side,
-                prev1,
-                prev2,
-                &mut quiets_tried,
-                &mut best_score,
-                &mut best_move_at_node,
-            );
-            searched_moves += 1;
-        } else if staged {
-            self.move_picker_stats.enabled_nodes += 1;
-            let mut emitted = [false; NUM_CELLS];
-            let mut stop = false;
-            for stage in 0..MOVE_PICKER_STAGE_COUNT {
-                let profile_start = self.profile_start();
-                let stage_moves = self.generate_move_picker_stage(
-                    board,
-                    ply,
-                    depth,
-                    weights,
-                    tt_move,
-                    stage,
-                    &mut emitted,
-                );
-                self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
-                self.move_picker_stats.stage_reached[stage] += 1;
-                self.move_picker_stats.stage_moves[stage] += stage_moves.len() as u64;
-                if stage == 4 && !stage_moves.is_empty() {
-                    self.move_picker_stats.quiet_generated_nodes += 1;
-                }
-
-                for (mv, is_forcing) in stage_moves {
-                    stop = self.search_alpha_beta_child(
-                        board,
-                        weights,
-                        inc,
-                        depth,
-                        ply,
-                        searched_moves,
-                        mv,
-                        is_forcing,
-                        false,
-                        is_pv,
-                        &mut alpha,
-                        beta,
-                        side,
-                        prev1,
-                        prev2,
-                        &mut quiets_tried,
-                        &mut best_score,
-                        &mut best_move_at_node,
-                    );
-                    searched_moves += 1;
-                    if stop {
-                        self.move_picker_stats.stage_cutoffs[stage] += 1;
-                        if stage < 4 {
-                            self.move_picker_stats.quiet_skipped_nodes += 1;
-                        }
-                        break;
-                    }
-                }
-
-                if stop || self.aborted {
-                    break;
-                }
-            }
-        } else {
-            self.move_picker_stats.legacy_nodes += 1;
-
-            // === Reverse futility ===
-            // A shallow non-PV node whose static evaluation clears beta by a margin is taken to fail high without
-            // searching it. The evaluation knows nothing of tactics, so the node must be free of the opponent
-            // threats in `blocks_reverse_futility`; a five-threat never reaches this branch when the forced-reply
-            // restriction is on, and is refused here when it is off.
-            if let Some(margin) = E::REVERSE_FUTILITY_MARGIN.filter(|_| self.use_reverse_futility) {
-                if !is_pv
-                    && depth <= REVERSE_FUTILITY_MAX_DEPTH
-                    && alpha.abs() < FORCED_SCORE_BAND
-                    && beta.abs() < FORCED_SCORE_BAND
-                    && !classified.is_empty()
-                    && !classified.iter().any(|c| blocks_reverse_futility(c.opp))
-                {
-                    let profile_start = self.profile_start();
-                    let (static_eval, detail) = inc.eval(board, self.profile.enabled);
-                    self.profile_add(SearchProfileBucket::Eval, profile_start);
-                    self.profile.add_eval_state_detail(detail);
-                    if static_eval.abs() < FORCED_SCORE_BAND
-                        && static_eval - margin * depth as i32 >= beta
-                    {
-                        return static_eval;
-                    }
-                }
-            }
-
-            self.prepare_policy_move(board, inc, ply, depth, Some(&classified));
-            let profile_start = self.profile_start();
-            let mut moves = self.order_classified(board, ply, &classified);
-            self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
-            if moves.is_empty() {
-                return 0;
-            }
-
-            // TT-best move first for legacy generate-all ordering.
-            if let Some(tt_mv) = tt_move {
-                if let Some(pos) = moves.iter().position(|&(m, _)| m == tt_mv) {
-                    if pos != 0 {
-                        moves.swap(0, pos);
-                    }
-                }
-            }
-
-            if ply == 1 && self.prior_reply && depth >= 4 {
-                if let (Some(parent), Some(current)) = (prev1, tt_move) {
-                    let previous = self.root_child_replies[parent][1] as Move;
-                    if previous < NUM_CELLS && moves.first().is_some_and(|&(mv, _)| mv == current)
-                        && !classified.iter().any(|c| c.my == ThreatKind::Five || c.opp == ThreatKind::Five)
-                    {
-                        if let Some(rank) = moves.iter().position(|&(mv, forcing)| mv == previous && !forcing) {
-                            if rank > 1 {
-                                moves[1..=rank].rotate_right(1);
-                            }
-                        }
-                    }
-                }
-            }
-            for &(mv, is_forcing) in moves.iter() {
-                let stop = self.search_alpha_beta_child(
-                    board,
-                    weights,
-                    inc,
-                    depth,
-                    ply,
-                    searched_moves,
-                    mv,
-                    is_forcing,
-                    known_win == Some(mv),
-                    is_pv,
-                    &mut alpha,
-                    beta,
-                    side,
-                    prev1,
-                    prev2,
-                    &mut quiets_tried,
-                    &mut best_score,
-                    &mut best_move_at_node,
-                );
-                searched_moves += 1;
-                if stop || self.aborted {
-                    break;
-                }
-            }
-        }
-
-        if searched_moves == 0 {
+        if searched_moves == 0 || self.aborted {
             return 0;
         }
-        if self.aborted {
-            return 0;
-        }
-        // === TT store ===
-        // bound ??????????已???????
-        //   - best_score <= original_alpha ??fail-low (Upper bound, true value ??
-        //   - best_score >= beta            ??fail-high (Lower bound, true value ??
-        //   - ????                         ??Exact PV node
         let bound = if best_score <= original_alpha {
             Bound::Upper
         } else if best_score >= beta {
@@ -2607,9 +2442,8 @@ impl Searcher {
                 Bound::Lower => engine::p4r0_census::NodeBound::Cut,
                 Bound::Exact => engine::p4r0_census::NodeBound::Exact,
             };
-            self.census.record(census_forced, searched_moves, observed);
+            self.census.record(census_forced.observed, searched_moves, observed);
         }
-        // depth???????ル??? u8????????????????????ル?????saturate. ?????????녳븢??max_depth ??20??????????????????????대첉??
         let profile_start = self.profile_start();
         self.tt.store(
             board.zobrist,
@@ -2621,6 +2455,317 @@ impl Searcher {
         self.profile_add(SearchProfileBucket::Tt, profile_start);
 
         best_score
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alpha_beta_body<E: SearchEvalState>(
+        &mut self,
+        board: &mut Board,
+        weights: &NnueWeights,
+        inc: &mut E,
+        depth: u32,
+        ply: usize,
+        mut alpha: i32,
+        beta: i32,
+        tt_move: Option<Move>,
+        is_pv: bool,
+        ns: &mut PlyScratch,
+    ) -> Option<(i32, usize, Option<Move>, AlphaBetaOutcome)> {
+        let mut best_score = -INF;
+        let mut best_move_at_node: Option<Move> = None;
+        let side = board.side_to_move as usize;
+
+        let prev1: Option<Move> = board.history.last().copied();
+        let prev2: Option<Move> = if board.history.len() >= 2 {
+            Some(board.history[board.history.len() - 2])
+        } else {
+            None
+        };
+
+        ns.quiets_tried.clear();
+        let mut searched_moves = 0usize;
+        let census_forced = if self.census.enabled {
+            self.census.observe_node(board, &mut self.census_scratch)
+        } else {
+            None
+        };
+
+        let mut tt_tried = false;
+        let mut tt_cutoff = false;
+        let mut saved_history: Option<[i32; NUM_CELLS]> = None;
+        let rfp_possible = E::REVERSE_FUTILITY_MARGIN.is_some()
+            && self.use_reverse_futility
+            && !is_pv
+            && depth <= REVERSE_FUTILITY_MAX_DEPTH
+            && alpha.abs() < FORCED_SCORE_BAND
+            && beta.abs() < FORCED_SCORE_BAND;
+
+        if !is_pv
+            && !self.census.enabled
+            && self.use_forced_restriction
+            && !rfp_possible
+            && engine::p4r0_census::rule_admits_restriction(board.effective_rule_set())
+        {
+            if let Some(tt_mv) = tt_move {
+                if self.is_candidate_move(board, tt_mv) && !self.board_has_any_five_completion(board) {
+                    let (my_kind, opp_kind) = self.classify_pair(board, tt_mv);
+                    let is_forcing = self.move_is_forcing(my_kind, opp_kind);
+                    if ply < 64 {
+                        self.policy_valid[ply] = false;
+                        self.quiet_seen[ply] = 0;
+                    }
+                    if depth >= 3 {
+                        saved_history = Some(self.history[side]);
+                    }
+                    let stop = self.search_alpha_beta_child(
+                        board,
+                        weights,
+                        inc,
+                        depth,
+                        ply,
+                        0,
+                        tt_mv,
+                        is_forcing,
+                        false,
+                        is_pv,
+                        &mut alpha,
+                        beta,
+                        side,
+                        prev1,
+                        prev2,
+                        &mut ns.quiets_tried,
+                        &mut best_score,
+                        &mut best_move_at_node,
+                    );
+                    searched_moves = 1;
+                    tt_tried = true;
+                    if stop || self.aborted {
+                        tt_cutoff = true;
+                    }
+                }
+            }
+        }
+
+        if !tt_cutoff {
+            let profile_start = self.profile_start();
+            self.classified_candidates_into(board, &mut ns.cand_scratch, &mut ns.classified);
+            self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
+
+            let mut forced_only: Option<Move> = None;
+            let mut known_win = None;
+            if !tt_tried && self.use_forced_restriction {
+                use engine::p4r0_census::SoundReply;
+                let (reply, win) = sound_reply_from_classified(board, &ns.classified);
+                known_win = win;
+                match reply {
+                    SoundReply::NotForced => {}
+                    SoundReply::WinNow(mv) => {
+                        known_win = Some(mv);
+                        forced_only = Some(mv);
+                    }
+                    SoundReply::OnlyBlock(mv) => forced_only = Some(mv),
+                    SoundReply::Lost => {
+                        return Some((
+                            0,
+                            0,
+                            None,
+                            AlphaBetaOutcome {
+                                observed: census_forced,
+                                early_score: Some(-(WIN_SCORE - (ply as i32 + 2))),
+                            },
+                        ));
+                    }
+                }
+            }
+
+            if let Some(only) = forced_only {
+                let _ = self.search_alpha_beta_child(
+                    board,
+                    weights,
+                    inc,
+                    depth,
+                    ply,
+                    searched_moves,
+                    only,
+                    true,
+                    known_win == Some(only),
+                    is_pv,
+                    &mut alpha,
+                    beta,
+                    side,
+                    prev1,
+                    prev2,
+                    &mut ns.quiets_tried,
+                    &mut best_score,
+                    &mut best_move_at_node,
+                );
+                searched_moves += 1;
+            } else {
+                if !tt_tried && rfp_possible {
+                    if let Some(margin) = E::REVERSE_FUTILITY_MARGIN {
+                        if !ns.classified.is_empty()
+                            && !ns.classified.iter().any(|c| blocks_reverse_futility(c.opp))
+                        {
+                            let profile_start = self.profile_start();
+                            let (static_eval, detail) = inc.eval(board, self.profile.enabled);
+                            self.profile_add(SearchProfileBucket::Eval, profile_start);
+                            self.profile.add_eval_state_detail(detail);
+                            if static_eval.abs() < FORCED_SCORE_BAND
+                                && static_eval - margin * depth as i32 >= beta
+                            {
+                                return Some((
+                                    0,
+                                    0,
+                                    None,
+                                    AlphaBetaOutcome {
+                                        observed: census_forced,
+                                        early_score: Some(static_eval),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if !is_pv && !tt_tried {
+                    if let Some(tt_mv) = tt_move {
+                        if let Some(c) = ns.classified.iter().find(|c| c.mv == tt_mv) {
+                            let is_forcing = self.move_is_forcing(c.my, c.opp);
+                            if ply < 64 {
+                                self.policy_valid[ply] = false;
+                                self.quiet_seen[ply] = 0;
+                            }
+                            if depth >= 3 {
+                                saved_history = Some(self.history[side]);
+                            }
+                            let stop = self.search_alpha_beta_child(
+                                board,
+                                weights,
+                                inc,
+                                depth,
+                                ply,
+                                0,
+                                tt_mv,
+                                is_forcing,
+                                known_win == Some(tt_mv),
+                                is_pv,
+                                &mut alpha,
+                                beta,
+                                side,
+                                prev1,
+                                prev2,
+                                &mut ns.quiets_tried,
+                                &mut best_score,
+                                &mut best_move_at_node,
+                            );
+                            searched_moves = 1;
+                            tt_tried = true;
+                            if stop || self.aborted {
+                                tt_cutoff = true;
+                            }
+                        }
+                    }
+                }
+
+                if !tt_cutoff {
+                    self.prepare_policy_move(
+                        board,
+                        inc,
+                        ply,
+                        depth,
+                        Some(&ns.classified),
+                        !tt_tried,
+                        &mut ns.cand_scratch,
+                        &mut ns.fallback_classified,
+                    );
+                    let profile_start = self.profile_start();
+                    self.order_classified_into(
+                        board,
+                        ply,
+                        &ns.classified,
+                        saved_history.as_ref().unwrap_or(&self.history[side]),
+                        &mut ns.packed,
+                        &mut ns.moves,
+                    );
+                    self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
+                    if ns.moves.is_empty() {
+                        return None;
+                    }
+
+                    if let Some(tt_mv) = tt_move {
+                        if let Some(pos) = ns.moves.iter().position(|&(m, _)| m == tt_mv) {
+                            if pos != 0 {
+                                ns.moves.swap(0, pos);
+                            }
+                        }
+                    }
+
+                    if ply == 1 && self.prior_reply && depth >= 4 {
+                        if let (Some(parent), Some(current)) = (prev1, tt_move) {
+                            let previous = self.root_child_replies[parent][1] as Move;
+                            if previous < NUM_CELLS
+                                && ns.moves.first().is_some_and(|&(mv, _)| mv == current)
+                                && !ns
+                                    .classified
+                                    .iter()
+                                    .any(|c| c.my == ThreatKind::Five || c.opp == ThreatKind::Five)
+                            {
+                                if let Some(rank) = ns
+                                    .moves
+                                    .iter()
+                                    .position(|&(mv, forcing)| mv == previous && !forcing)
+                                {
+                                    if rank > 1 {
+                                        ns.moves[1..=rank].rotate_right(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let start_idx = usize::from(
+                        tt_tried && tt_move.is_some_and(|tt_mv| ns.moves[0].0 == tt_mv),
+                    );
+                    for i in start_idx..ns.moves.len() {
+                        let (mv, is_forcing) = ns.moves[i];
+                        let stop = self.search_alpha_beta_child(
+                            board,
+                            weights,
+                            inc,
+                            depth,
+                            ply,
+                            searched_moves,
+                            mv,
+                            is_forcing,
+                            known_win == Some(mv),
+                            is_pv,
+                            &mut alpha,
+                            beta,
+                            side,
+                            prev1,
+                            prev2,
+                            &mut ns.quiets_tried,
+                            &mut best_score,
+                            &mut best_move_at_node,
+                        );
+                        searched_moves += 1;
+                        if stop || self.aborted {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some((
+            best_score,
+            searched_moves,
+            best_move_at_node,
+            AlphaBetaOutcome {
+                observed: census_forced,
+                early_score: None,
+            },
+        ))
     }
 
     fn search_alpha_beta_child<E: SearchEvalState>(
@@ -2702,8 +2847,6 @@ impl Searcher {
             let profile_start = self.profile_start();
             self.make_board_move(board, mv);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.push_threat_field(board, mv);
-            self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
             let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
@@ -2756,7 +2899,6 @@ impl Searcher {
             let profile_start = self.profile_start();
             self.undo_board_move(board);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.pop_threat_field(board);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
         }
 
@@ -2852,9 +2994,10 @@ impl Searcher {
         // The completing-cell restriction is sound for Freestyle/Standard;
         // Caro end-blocks and forbidden-point rules need their own reply sets.
         let mut forced_reply = false;
+        let mut forced_block_move: Option<Move> = None;
         let precheck = engine::p4r0_census::rule_admits_restriction(board.effective_rule_set())
             && (!self.qfive_prefilter || may_complete_five(&board.black) || may_complete_five(&board.white));
-        let prechecked = if precheck && self.sparse_fives {
+        if precheck && self.sparse_fives {
             let us = board.side_to_move;
             let mut wins = five_completions(board, us);
             if wins.next().is_some() {
@@ -2868,30 +3011,32 @@ impl Searcher {
                 return -(WIN_SCORE - (ply as i32 + 2));
             }
             forced_reply = block.is_some();
-            block.map(|mv| (vec![mv], vec![(ThreatKind::None, ThreatKind::Five)]))
-        } else if precheck {
-            let candidates = self.board_candidate_moves(board);
-            let kinds: Vec<(ThreatKind, ThreatKind)> = candidates
-                .iter()
-                .map(|&mv| self.classify_pair(board, mv))
-                .collect();
-            if kinds.iter().any(|&(my, _)| my == ThreatKind::Five) {
+            forced_block_move = block;
+        }
+
+        let mut qs = self.take_q_scratch(qply as usize);
+        if precheck && !self.sparse_fives {
+            self.board_candidate_moves_into(board, &mut qs.candidates);
+            qs.kinds.clear();
+            qs.kinds
+                .extend(qs.candidates.iter().map(|&mv| self.classify_pair(board, mv)));
+            if qs.kinds.iter().any(|&(my, _)| my == ThreatKind::Five) {
+                self.return_q_scratch(qply as usize, qs);
                 self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
                 return WIN_SCORE - (ply as i32 + 1);
             }
-            let fives = kinds
+            let fives = qs
+                .kinds
                 .iter()
                 .filter(|&&(_, opp)| opp == ThreatKind::Five)
                 .count();
             if fives >= 2 {
+                self.return_q_scratch(qply as usize, qs);
                 self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
                 return -(WIN_SCORE - (ply as i32 + 2));
             }
             forced_reply = fives == 1;
-            Some((candidates, kinds))
-        } else {
-            None
-        };
+        }
 
         // A unique exact block guarantees one legal forcing child. Its search
         // supplies the value at this node and passing is unavailable.
@@ -2905,10 +3050,12 @@ impl Searcher {
             value
         };
         if !forced_reply && qply >= QSEARCH_MAX_PLY {
+            self.return_q_scratch(qply as usize, qs);
             self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
             return stand_pat;
         }
         if !forced_reply && stand_pat >= beta {
+            self.return_q_scratch(qply as usize, qs);
             self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
             return stand_pat;
         }
@@ -2916,31 +3063,42 @@ impl Searcher {
             alpha = stand_pat;
         }
 
-        let (candidates, kinds) = prechecked.unwrap_or_else(|| {
-            let candidates = self.board_candidate_moves(board);
-            let kinds = candidates
-                .iter()
-                .map(|&mv| self.classify_pair(board, mv))
-                .collect();
-            (candidates, kinds)
-        });
-        if candidates.is_empty() {
+        if precheck && self.sparse_fives {
+            qs.candidates.clear();
+            qs.kinds.clear();
+            if let Some(mv) = forced_block_move {
+                qs.candidates.push(mv);
+                qs.kinds.push((ThreatKind::None, ThreatKind::Five));
+            } else {
+                self.board_candidate_moves_into(board, &mut qs.candidates);
+                qs.kinds
+                    .extend(qs.candidates.iter().map(|&mv| self.classify_pair(board, mv)));
+            }
+        } else if !precheck {
+            self.board_candidate_moves_into(board, &mut qs.candidates);
+            qs.kinds.clear();
+            qs.kinds
+                .extend(qs.candidates.iter().map(|&mv| self.classify_pair(board, mv)));
+        }
+        if qs.candidates.is_empty() {
+            self.return_q_scratch(qply as usize, qs);
             self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
             return stand_pat;
         }
 
         // Reuse both classifications for move generation.
-        let opp_has_five = kinds.iter().any(|&(_, k)| matches!(k, ThreatKind::Five));
+        let opp_has_five = qs.kinds.iter().any(|&(_, k)| matches!(k, ThreatKind::Five));
 
-        let mut forcing: Vec<(Move, i32)> = Vec::new();
-        for (i, &mv) in candidates.iter().enumerate() {
-            let (my_kind, opp_kind) = kinds[i];
+        qs.forcing.clear();
+        for (i, &mv) in qs.candidates.iter().enumerate() {
+            let (my_kind, opp_kind) = qs.kinds[i];
 
             // ????븐뼐????傭?끆?????Β?ｊ콞?轅붽틓?????⑸걦?????????諛몃마嶺뚮?????꾩렯?????must-block ????? ????轅붽틓???壤굿??덊뒌??????????怨뺤떪???????????????.
             // Q1: an immediate five wins outright. Return the score its child would report
             // (`WIN_SCORE - (ply + 1)`) without making the move or updating the eval state; the
             // value is identical, only the terminal child node is skipped.
             if matches!(my_kind, ThreatKind::Five) {
+                self.return_q_scratch(qply as usize, qs);
                 self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
                 return WIN_SCORE - (ply as i32 + 1);
             }
@@ -2948,7 +3106,7 @@ impl Searcher {
             if opp_has_five {
                 // Must-block ????븐뼐???????????븐뼔???? ??? Five ????븐뼐??????⑤슢?????壤굿??띾?????????
                 if matches!(opp_kind, ThreatKind::Five) {
-                    forcing.push((mv, 900_000));
+                    qs.forcing.push((mv, 900_000));
                 }
                 continue;
             }
@@ -2956,31 +3114,31 @@ impl Searcher {
             // ?????????????ル??????????????????已???????packed table.
             let attack = QS_ATTACK_TABLE[my_kind as usize];
             if attack > 0 {
-                forcing.push((mv, attack));
+                qs.forcing.push((mv, attack));
                 continue;
             }
 
             // ??? OpenFour ????븐뼐??????⑤슢?????壤굿??띾????????????ル??????(??????opp_kind ?????.
             if matches!(opp_kind, ThreatKind::OpenFour) {
-                forcing.push((mv, 700_000));
+                qs.forcing.push((mv, 700_000));
             }
         }
 
-        if forcing.is_empty() {
+        if qs.forcing.is_empty() {
+            self.return_q_scratch(qply as usize, qs);
             self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
             return stand_pat;
         }
 
-        forcing.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        qs.forcing.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
         let mut best = if forced_reply { -INF } else { stand_pat };
-        for &(mv, _) in &forcing {
+        for i in 0..qs.forcing.len() {
+            let mv = qs.forcing[i].0;
             let make_undo_profile_start = self.profile_start();
             let profile_start = self.profile_start();
             self.make_board_move(board, mv);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.push_threat_field(board, mv);
-            self.stress_threat_field_query(board);
             let profile_start = self.profile_start();
             let detail = inc.push_move_with_search_state(board, mv, self.profile.enabled, self.shared_codebook_board_state());
             self.profile_add(SearchProfileBucket::EvalStatePushPop, profile_start);
@@ -2995,10 +3153,10 @@ impl Searcher {
             let profile_start = self.profile_start();
             self.undo_board_move(board);
             self.profile_add(SearchProfileBucket::BoardMakeUndo, profile_start);
-            self.pop_threat_field(board);
             self.profile_add(SearchProfileBucket::MakeUndo, make_undo_profile_start);
 
             if self.aborted {
+                self.return_q_scratch(qply as usize, qs);
                 self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
                 return 0;
             }
@@ -3014,6 +3172,7 @@ impl Searcher {
             }
         }
 
+        self.return_q_scratch(qply as usize, qs);
         self.profile_add(SearchProfileBucket::QSearch, qsearch_profile_start);
         best
     }
@@ -3027,250 +3186,16 @@ impl Searcher {
     /// of the order_moves time vs the previous `Vec<(Move, i32, bool)>`
     /// + `sort_unstable_by(|a,b| b.1.cmp(&a.1))` form. Search throughput
     /// gain ~3-5%.
-    fn generate_move_picker_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        depth: u32,
-        _weights: &NnueWeights,
-        tt_move: Option<Move>,
-        stage: usize,
-        emitted: &mut [bool; NUM_CELLS],
-    ) -> Vec<(Move, bool)> {
-        let side = board.side_to_move as usize;
-        let (my, opp) = match board.side_to_move {
-            Stone::Black => (&board.black, &board.white),
-            Stone::White => (&board.white, &board.black),
-        };
-        if self.use_tail_threat_materialize {
-            match stage {
-                0 => self.generate_tt_stage(board, ply, side, my, opp, emitted, tt_move),
-                1 => self.generate_direct_urgent_stage(board, ply, side, my, opp, emitted),
-                2 => self.generate_killer_stage(board, ply, side, my, opp, emitted),
-                3 => self.generate_l1_threat_stage(board, ply, depth, side, my, opp, emitted, true),
-                4 => self.generate_quiet_stage(board, ply, side, my, opp, emitted),
-                _ => Vec::new(),
-            }
-        } else {
-            match stage {
-                0 => self.generate_tt_stage(board, ply, side, my, opp, emitted, tt_move),
-                1 => {
-                    self.generate_l1_threat_stage(board, ply, depth, side, my, opp, emitted, false)
-                }
-                2 => self.generate_forcing_stage(board, ply, side, my, opp, emitted),
-                3 => self.generate_killer_stage(board, ply, side, my, opp, emitted),
-                4 => self.generate_quiet_stage(board, ply, side, my, opp, emitted),
-                _ => Vec::new(),
-            }
-        }
-    }
-
-    fn generate_tt_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-        tt_move: Option<Move>,
-    ) -> Vec<(Move, bool)> {
-        let mut out = Vec::with_capacity(1);
-        if let Some(mv) = tt_move {
-            if let Some((_, mv, is_forcing)) =
-                self.score_stage_move(board, ply, side, my, opp, emitted, mv)
-            {
-                out.push((mv, is_forcing));
-            }
-        }
-        out
-    }
-
-    fn generate_l1_threat_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        depth: u32,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-        tail_query: bool,
-    ) -> Vec<(Move, bool)> {
-        if tail_query && depth < 2 {
-            return Vec::new();
-        }
-        let Some(field) = self.threat_field.as_mut() else {
-            return Vec::new();
-        };
-        let pending = field.pending_dirty_count();
-        if tail_query {
-            self.move_picker_stats.tail_l1_query_nodes += 1;
-            self.move_picker_stats.tail_l1_query_dirty_cells += pending as u64;
-            let bucket = move_picker_dirty_hist_bucket(pending);
-            self.move_picker_stats.tail_l1_query_dirty_hist[bucket] += 1;
-        }
-        if pending > 0 {
-            self.move_picker_stats.l1_materialize_nodes += 1;
-            self.move_picker_stats.l1_materialize_dirty_cells += pending as u64;
-        }
-        let us = board.side_to_move;
-        let them = us.opponent();
-        let mut sources = Vec::with_capacity(10);
-        for &(source_side, kind) in &[
-            (us, ThreatKind::Five),
-            (them, ThreatKind::Five),
-            (us, ThreatKind::OpenFour),
-            (them, ThreatKind::OpenFour),
-            (us, ThreatKind::DoubleFour),
-            (them, ThreatKind::DoubleFour),
-            (us, ThreatKind::FourThree),
-            (them, ThreatKind::FourThree),
-            (us, ThreatKind::ClosedFour),
-            (them, ThreatKind::ClosedFour),
-        ] {
-            sources.push(field.tier_sources(board, source_side, kind));
-        }
-        let mut packed = Vec::new();
-        for source in sources {
-            for mv in source.iter_ones() {
-                if let Some(entry) = self.score_stage_move(board, ply, side, my, opp, emitted, mv) {
-                    packed.push(entry);
-                }
-            }
-        }
-        sort_packed_stage_moves(&mut packed);
-        packed.into_iter().map(|(_, mv, f)| (mv, f)).collect()
-    }
-
-    fn generate_direct_urgent_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-    ) -> Vec<(Move, bool)> {
-        self.move_picker_stats.direct_urgent_nodes += 1;
-        let us = board.side_to_move;
-        let them = us.opponent();
-        let mut packed = Vec::new();
-        for mv in self.board_candidate_moves(board) {
-            if emitted[mv] {
-                continue;
-            }
-            let my_kind = classify_move_fast(board, mv, us);
-            let opp_kind = classify_move_fast(board, mv, them);
-            let urgent = matches!(my_kind, ThreatKind::Five | ThreatKind::OpenFour)
-                || matches!(opp_kind, ThreatKind::Five | ThreatKind::OpenFour);
-            if urgent {
-                let (score, is_forcing) =
-                    self.move_score_and_forcing(mv, ply, side, my, opp, board);
-                emitted[mv] = true;
-                packed.push((score, mv, is_forcing));
-            }
-        }
-        self.move_picker_stats.direct_urgent_moves += packed.len() as u64;
-        sort_packed_stage_moves(&mut packed);
-        packed.into_iter().map(|(_, mv, f)| (mv, f)).collect()
-    }
-
-    fn generate_forcing_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-    ) -> Vec<(Move, bool)> {
-        let mut packed = Vec::new();
-        for mv in self.board_candidate_moves(board) {
-            if emitted[mv] {
-                continue;
-            }
-            let (score, is_forcing) = self.move_score_and_forcing(mv, ply, side, my, opp, board);
-            if is_forcing {
-                emitted[mv] = true;
-                packed.push((score, mv, is_forcing));
-            }
-        }
-        sort_packed_stage_moves(&mut packed);
-        packed.into_iter().map(|(_, mv, f)| (mv, f)).collect()
-    }
-
-    fn generate_killer_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-    ) -> Vec<(Move, bool)> {
-        let mut out = Vec::with_capacity(2);
-        if ply < 64 {
-            for mv in self.killers[ply] {
-                if let Some(mv) = mv {
-                    if let Some((_, mv, is_forcing)) =
-                        self.score_stage_move(board, ply, side, my, opp, emitted, mv)
-                    {
-                        out.push((mv, is_forcing));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn generate_quiet_stage(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-    ) -> Vec<(Move, bool)> {
-        let mut packed = Vec::new();
-        for mv in self.board_candidate_moves(board) {
-            if emitted[mv] {
-                continue;
-            }
-            let (score, is_forcing) = self.move_score_and_forcing(mv, ply, side, my, opp, board);
-            emitted[mv] = true;
-            packed.push((score, mv, is_forcing));
-        }
-        sort_packed_stage_moves(&mut packed);
-        packed.into_iter().map(|(_, mv, f)| (mv, f)).collect()
-    }
-
-    fn score_stage_move(
-        &mut self,
-        board: &Board,
-        ply: usize,
-        side: usize,
-        my: &BitBoard,
-        opp: &BitBoard,
-        emitted: &mut [bool; NUM_CELLS],
-        mv: Move,
-    ) -> Option<(i32, Move, bool)> {
-        if mv >= NUM_CELLS || !board.is_legal_move(mv) {
-            return None;
-        }
-        if emitted[mv] {
-            self.move_picker_stats.duplicate_suppressed += 1;
-            return None;
-        }
-        let (score, is_forcing) = self.move_score_and_forcing(mv, ply, side, my, opp, board);
-        emitted[mv] = true;
-        Some((score, mv, is_forcing))
-    }
     #[inline]
     fn classify_pair(&self, board: &Board, mv: Move) -> (ThreatKind, ThreatKind) {
         if self.paired_threats && board.effective_rule_set() == RuleSet::Freestyle {
-            engine::vct::classify_freestyle_pair(board, mv)
+            engine::vct::classify_freestyle_pair(
+                board,
+                mv,
+                self.board_search_state
+                    .as_ref()
+                    .and_then(|s| s.packed_lines(mv)),
+            )
         } else {
             let side = board.side_to_move;
             (classify_move_fast(board, mv, side), classify_move_fast(board, mv, side.opponent()))
@@ -3278,18 +3203,30 @@ impl Searcher {
     }
 
     /// The node's candidate moves, each with its threat class for the side to move and for the opponent.
+    fn classified_candidates_into(
+        &self,
+        board: &Board,
+        cand_scratch: &mut Vec<Move>,
+        out: &mut Vec<ClassifiedMove>,
+    ) {
+        self.board_candidate_moves_into(board, cand_scratch);
+        out.clear();
+        out.extend(cand_scratch.iter().map(|&mv| {
+            let (my, opp) = self.classify_pair(board, mv);
+            ClassifiedMove { mv, my, opp }
+        }));
+    }
+
     fn classified_candidates(&self, board: &Board) -> Vec<ClassifiedMove> {
-        self.board_candidate_moves(board)
-            .into_iter()
-            .map(|mv| {
-                let (my, opp) = self.classify_pair(board, mv);
-                ClassifiedMove { mv, my, opp }
-            })
-            .collect()
+        let mut cand = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(64);
+        self.classified_candidates_into(board, &mut cand, &mut out);
+        out
     }
 
     /// Score this node's quiet moves with the per-move policy, or mark the ply as unscored. `classified` is the
     /// node's candidate list when the caller already has it.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_policy_move<E: SearchEvalState>(
         &mut self,
         board: &Board,
@@ -3297,25 +3234,29 @@ impl Searcher {
         ply: usize,
         depth: u32,
         classified: Option<&[ClassifiedMove]>,
+        reset_quiet_seen: bool,
+        cand_scratch: &mut Vec<Move>,
+        fallback_classified: &mut Vec<ClassifiedMove>,
     ) {
         if ply >= 64 {
             return;
         }
         self.policy_valid[ply] = false;
-        self.quiet_seen[ply] = 0;
+        if reset_quiet_seen {
+            self.quiet_seen[ply] = 0;
+        }
         if depth < POLICY_MOVE_MIN_DEPTH {
             return;
         }
         let Some(model) = self.policy_move.take() else {
             return;
         };
-        if inc.policy_move_prepare(model.codebook_dim()) {
-            let generated;
+        if inc.policy_move_prepare(board.side_to_move, model.codebook_dim()) {
             let classified = match classified {
                 Some(classified) => classified,
                 None => {
-                    generated = self.classified_candidates(board);
-                    &generated[..]
+                    self.classified_candidates_into(board, cand_scratch, fallback_classified);
+                    &fallback_classified[..]
                 }
             };
             self.policy_input.resize(model.input_len(), 0.0);
@@ -3327,9 +3268,13 @@ impl Searcher {
                 if c.my != ThreatKind::None || c.opp != ThreatKind::None {
                     continue;
                 }
-                inc.policy_move_inputs(board, c.mv, &mut self.policy_input);
-                self.policy_logits[ply][c.mv] =
-                    model.score(&self.policy_input, &mut self.policy_hidden);
+                self.policy_logits[ply][c.mv] = inc.score_policy_quiet(
+                    board,
+                    c.mv,
+                    &model,
+                    &mut self.policy_input,
+                    &mut self.policy_hidden,
+                );
             }
             self.policy_valid[ply] = true;
         }
@@ -3348,6 +3293,44 @@ impl Searcher {
         self.order_classified(board, ply, &classified)
     }
 
+    /// Order an already classified candidate list into `out` reusing `packed`.
+    fn order_classified_into(
+        &self,
+        board: &Board,
+        ply: usize,
+        classified: &[ClassifiedMove],
+        history_row: &[i32; NUM_CELLS],
+        packed: &mut Vec<u64>,
+        out: &mut Vec<(Move, bool)>,
+    ) {
+        let (my, opp) = match board.side_to_move {
+            Stone::Black => (&board.black, &board.white),
+            Stone::White => (&board.white, &board.black),
+        };
+
+        const SCORE_BIAS: i64 = 1 << 30;
+        const MV_MASK: u64 = (1 << 9) - 1;
+        const FORCING_BIT: u64 = 1 << 9;
+
+        packed.clear();
+        packed.extend(classified.iter().map(|c| {
+            let m = c.mv;
+            let (s, f) =
+                self.score_classified_move(m, c.my, c.opp, ply, history_row, my, opp, board);
+            let score_u = (s as i64 + SCORE_BIAS) as u64;
+            (score_u << 16) | (if f { FORCING_BIT } else { 0 }) | (m as u64)
+        }));
+
+        packed.sort_unstable_by(|a, b| b.cmp(a));
+
+        out.clear();
+        out.extend(packed.iter().map(|&p| {
+            let mv = (p & MV_MASK) as Move;
+            let f = (p & FORCING_BIT) != 0;
+            (mv, f)
+        }));
+    }
+
     /// Order an already classified candidate list (see [`Self::classified_candidates`]).
     fn order_classified(
         &self,
@@ -3355,74 +3338,31 @@ impl Searcher {
         ply: usize,
         classified: &[ClassifiedMove],
     ) -> Vec<(Move, bool)> {
-        let side = board.side_to_move as usize;
-
-        let (my, opp) = match board.side_to_move {
-            Stone::Black => (&board.black, &board.white),
-            Stone::White => (&board.white, &board.black),
-        };
-
-        // Layout (highest ??lowest bit):
-        //   [bits 16..64]: score + SCORE_BIAS (i32 range easily fits 48 bits)
-        //   [bit  9]      : is_forcing flag
-        //   [bits 0..9]   : mv index (0..225 ??9 bits)
-        const SCORE_BIAS: i64 = 1 << 30;
-        const MV_MASK: u64 = (1 << 9) - 1;
-        const FORCING_BIT: u64 = 1 << 9;
-
-        let mut packed: Vec<u64> = classified
-            .iter()
-            .map(|c| {
-                let m = c.mv;
-                let (s, f) = self.score_classified_move(m, c.my, c.opp, ply, side, my, opp, board);
-                let score_u = (s as i64 + SCORE_BIAS) as u64;
-                (score_u << 16) | (if f { FORCING_BIT } else { 0 }) | (m as u64)
-            })
-            .collect();
-
-        // Descending order = best score first. sort_unstable on u64 hits
-        // the optimized pdqsort code path directly.
-        packed.sort_unstable_by(|a, b| b.cmp(a));
-
-        packed
-            .into_iter()
-            .map(|p| {
-                let mv = (p & MV_MASK) as Move;
-                let f = (p & FORCING_BIT) != 0;
-                (mv, f)
-            })
-            .collect()
+        let mut packed = Vec::with_capacity(classified.len());
+        let mut out = Vec::with_capacity(classified.len());
+        self.order_classified_into(
+            board,
+            ply,
+            classified,
+            &self.history[board.side_to_move as usize],
+            &mut packed,
+            &mut out,
+        );
+        out
     }
+
 
     /// ???????????遺얘턁?????????????????+ LMR-gating ??is_forcing ?????????????????
     /// is_forcing = ?????????븐뼐?????????OpenThree ?????????????????뀀???????true.
     /// ??????????LMR??reduce??? ?????????몃뒇???
-    fn move_score_and_forcing(
-        &self,
-        mv: Move,
-        ply: usize,
-        side: usize,
-        my: &engine::board::BitBoard,
-        opp: &engine::board::BitBoard,
-        board: &Board,
-    ) -> (i32, bool) {
-        let opp_side = match board.side_to_move {
-            Stone::Black => Stone::White,
-            Stone::White => Stone::Black,
-        };
-        let my_kind = classify_move_fast(board, mv, board.side_to_move);
-        let opp_kind = classify_move_fast(board, mv, opp_side);
-        self.score_classified_move(mv, my_kind, opp_kind, ply, side, my, opp, board)
-    }
-
-    /// [`Self::move_score_and_forcing`] for a move whose threat classes are already known.
+    /// [`Self::score_classified_move`] for a move whose threat classes are already known.
     fn score_classified_move(
         &self,
         mv: Move,
         my_kind: ThreatKind,
         opp_kind: ThreatKind,
         ply: usize,
-        side: usize,
+        history_row: &[i32; NUM_CELLS],
         my: &engine::board::BitBoard,
         opp: &engine::board::BitBoard,
         board: &Board,
@@ -3490,7 +3430,7 @@ impl Searcher {
                 score += 40_000;
             }
         }
-        score += self.history[side][mv].min(50_000);
+        score += history_row[mv].min(50_000);
 
         // Continuation-history bonuses. The reads share the same source of
         // `prev1` / `prev2` as the alpha_beta cutoff updates: each is the
@@ -3593,14 +3533,6 @@ fn five_completions(board: &Board, side: Stone) -> impl Iterator<Item = Move> + 
         }
     }
     candidates.iter_ones().filter(move |&mv| classify_move_fast(board, mv, side) == ThreatKind::Five)
-}
-
-fn sort_packed_stage_moves(moves: &mut [(i32, Move, bool)]) {
-    moves.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| b.1.cmp(&a.1))
-    });
 }
 // === Move ordering tier ?????===
 // ??tier ????buffer???????ル??? ??100 000??????????history/killer/center ???????밸븶筌믩끃?????// ?????????뼿??tier?? ??? ???汝뷴젆?琉??誘↔덱???????? ???????繹먮굞???
@@ -3779,7 +3711,7 @@ mod tests {
                 let mut wins = Vec::new();
                 for mv in (0..NUM_CELLS).filter(|&mv| board.is_empty(mv)) {
                     let original = classify_move_fast(&board, mv, side);
-                    let pair = engine::vct::classify_freestyle_pair(&board, mv);
+                    let pair = engine::vct::classify_freestyle_pair(&board, mv, state.packed_lines(mv));
                     assert_eq!(if side == board.side_to_move { pair.0 } else { pair.1 }, original);
                     if original == ThreatKind::Five { wins.push(mv); }
                     let (r, c) = ((mv / BOARD_SIZE) as i32, (mv % BOARD_SIZE) as i32);

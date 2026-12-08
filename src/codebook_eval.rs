@@ -572,6 +572,8 @@ pub(crate) trait QuantizedCodebookAccess {
     fn feature_len(&self) -> usize;
     fn pattern_count(&self) -> usize;
     fn validate_access(&self);
+    #[inline(always)]
+    fn prefetch_embedding(&self, _pattern_id: u32) {}
     fn add_embedding_to(&self, pattern_id: u32, out: &mut [i32]);
     fn add_embedding_delta_to(&self, old_pattern_id: u32, new_pattern_id: u32, out: &mut [i32]);
     fn score_uniform(&self, features: &[i32], group_divisor: usize) -> f32;
@@ -1231,17 +1233,630 @@ enum PatternJournal {
     /// Legacy vocabulary: journals the board's incrementally maintained
     /// `u16` ids directly.
     Legacy(ReversibleTokenJournal<u16, 4, MAX_DIRECTION_DELTAS>),
-    /// Full vocabulary: ids are recomputed from the bitboards for the dirty
-    /// cells of each move. `scratch` rows are only read for those cells.
+    /// Full vocabulary (`dim != 32` fallback): delegates to `cb2vec::ReversibleTokenJournal`.
     Full {
         journal: ReversibleTokenJournal<u32, 4, MAX_DIRECTION_DELTAS>,
         scratch: Vec<[u32; 4]>,
     },
+    /// Full vocabulary (`dim == 32`): stores pre-allocated raw/feature snapshots per
+    /// materialized ply so `pop` needs zero 6.4 MB embedding table reads.
+    FullFast(Box<FullVocabDeltaJournal>),
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirtyDirEntry {
+    cell: u16,
+    dir: u8,
+}
+
+#[derive(Clone, Copy)]
+struct DirtyDirList {
+    len: u8,
+    entries: [DirtyDirEntry; MAX_DIRECTION_DELTAS],
+}
+
+impl Default for DirtyDirList {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            entries: [DirtyDirEntry::default(); MAX_DIRECTION_DELTAS],
+        }
+    }
+}
+
+#[inline]
+fn dirty_dir_list_cached(mv: Move) -> &'static [DirtyDirEntry] {
+    static LISTS: OnceLock<Box<[DirtyDirList; NUM_CELLS]>> = OnceLock::new();
+    let table = LISTS.get_or_init(|| {
+        let mut all = Box::new([DirtyDirList::default(); NUM_CELLS]);
+        for m in 0..NUM_CELLS {
+            let (mr, mc) = ((m / BOARD_SIZE) as i32, (m % BOARD_SIZE) as i32);
+            let mut len = 0usize;
+            for &cell in dirty_cells_cached(m) {
+                if cell == m {
+                    for dir in 0u8..4 {
+                        all[m].entries[len] = DirtyDirEntry {
+                            cell: cell as u16,
+                            dir,
+                        };
+                        len += 1;
+                    }
+                    continue;
+                }
+                let dr = (cell / BOARD_SIZE) as i32 - mr;
+                let dc = (cell % BOARD_SIZE) as i32 - mc;
+                let dir = if dr == 0 {
+                    0
+                } else if dc == 0 {
+                    1
+                } else if dr == dc {
+                    2
+                } else {
+                    debug_assert_eq!(dr, -dc, "dirty cell off the move's lines");
+                    3
+                };
+                all[m].entries[len] = DirtyDirEntry {
+                    cell: cell as u16,
+                    dir,
+                };
+                len += 1;
+            }
+            all[m].len = len as u8;
+        }
+        all
+    });
+    let list = &table[mv];
+    &list.entries[..list.len as usize]
+}
+
+#[derive(Clone)]
+struct FullDeltaFrame {
+    deltas_resolved: bool,
+    materialized_black: bool,
+    materialized_white: bool,
+    sites_built: bool,
+    pending_len: u8,
+    delta_len: u8,
+    site_len: u8,
+    dirty_region_mask: u16,
+    pending_cells: [u16; MAX_DIRECTION_DELTAS],
+    pending_dirs: [u8; MAX_DIRECTION_DELTAS],
+    pending_packed: [u32; MAX_DIRECTION_DELTAS],
+    delta_cells: [u16; MAX_DIRECTION_DELTAS],
+    delta_dirs: [u8; MAX_DIRECTION_DELTAS],
+    old_ids: [u32; MAX_DIRECTION_DELTAS],
+    new_ids: [u32; MAX_DIRECTION_DELTAS],
+    site_cells: [u16; MAX_DIRTY_CELLS],
+    old_raw_black: [[i32; 32]; MAX_DIRTY_CELLS],
+    old_raw_white: [[i32; 32]; MAX_DIRTY_CELLS],
+    old_features_black: [i32; REGIONS * 32],
+    old_features_white: [i32; REGIONS * 32],
+}
+
+impl Default for FullDeltaFrame {
+    fn default() -> Self {
+        Self {
+            deltas_resolved: false,
+            materialized_black: false,
+            materialized_white: false,
+            sites_built: false,
+            pending_len: 0,
+            delta_len: 0,
+            site_len: 0,
+            dirty_region_mask: 0,
+            pending_cells: [0; MAX_DIRECTION_DELTAS],
+            pending_dirs: [0; MAX_DIRECTION_DELTAS],
+            pending_packed: [0; MAX_DIRECTION_DELTAS],
+            delta_cells: [0; MAX_DIRECTION_DELTAS],
+            delta_dirs: [0; MAX_DIRECTION_DELTAS],
+            old_ids: [0; MAX_DIRECTION_DELTAS],
+            new_ids: [0; MAX_DIRECTION_DELTAS],
+            site_cells: [0; MAX_DIRTY_CELLS],
+            old_raw_black: [[0; 32]; MAX_DIRTY_CELLS],
+            old_raw_white: [[0; 32]; MAX_DIRTY_CELLS],
+            old_features_black: [0; REGIONS * 32],
+            old_features_white: [0; REGIONS * 32],
+        }
+    }
+}
+
+impl FullDeltaFrame {
+    #[inline(always)]
+    fn push_delta(&mut self, cell: usize, dir: u8, old_id: u32, new_id: u32) {
+        let i = self.delta_len as usize;
+        debug_assert!(i < MAX_DIRECTION_DELTAS);
+        self.delta_cells[i] = cell as u16;
+        self.delta_dirs[i] = dir;
+        self.old_ids[i] = old_id;
+        self.new_ids[i] = new_id;
+        self.delta_len = (i + 1) as u8;
+    }
+
+    #[inline]
+    fn ensure_sites_built(&mut self) {
+        if self.sites_built {
+            return;
+        }
+        let delta_len = self.delta_len as usize;
+        let mut site_idx = 0usize;
+        let mut mask = 0u16;
+        let mut i = 0usize;
+        while i < delta_len {
+            let cell = self.delta_cells[i] as usize;
+            let mut end = i + 1;
+            while end < delta_len && self.delta_cells[end] as usize == cell {
+                end += 1;
+            }
+            self.site_cells[site_idx] = cell as u16;
+            mask |= 1u16 << region_of_cell(cell);
+            site_idx += 1;
+            i = end;
+        }
+        self.site_len = site_idx as u8;
+        self.dirty_region_mask = mask;
+        self.sites_built = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_side<W: QuantizedCodebookAccess, const WHITE: bool>(
+        &mut self,
+        weights: &W,
+        raw: &mut [i32],
+        cell_buf: &mut [i32],
+        features: &mut [i32],
+        profile: &mut EvalStateStepProfile,
+        profile_enabled: bool,
+    ) {
+        self.ensure_sites_built();
+        let delta_len = self.delta_len as usize;
+        let dirty_region_mask = self.dirty_region_mask;
+        let (old_features, old_raw, mat_flag) = if WHITE {
+            debug_assert!(!self.materialized_white);
+            (
+                &mut self.old_features_white,
+                &mut self.old_raw_white,
+                &mut self.materialized_white,
+            )
+        } else {
+            debug_assert!(!self.materialized_black);
+            (
+                &mut self.old_features_black,
+                &mut self.old_raw_black,
+                &mut self.materialized_black,
+            )
+        };
+        let mut rem = dirty_region_mask;
+        while rem != 0 {
+            let r = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let off = r * 32;
+            old_features[off..off + 32].copy_from_slice(&features[off..off + 32]);
+        }
+
+        let mut site_idx = 0usize;
+        let mut i = 0usize;
+        while i < delta_len {
+            let cell = self.delta_cells[i] as usize;
+            let mut end = i + 1;
+            while end < delta_len && self.delta_cells[end] as usize == cell {
+                end += 1;
+            }
+            let cell_off = cell * 32;
+            let raw_cell = &mut raw[cell_off..cell_off + 32];
+            debug_assert_eq!(self.site_cells[site_idx], cell as u16);
+            old_raw[site_idx].copy_from_slice(raw_cell);
+
+            let numeric_start = EvalStateStepProfile::start(profile_enabled);
+            for k in i..end {
+                if k + 3 < delta_len {
+                    let pf_old = self.old_ids[k + 3];
+                    let pf_new = self.new_ids[k + 3];
+                    weights.prefetch_embedding(if WHITE { full_swap_id(pf_old) } else { pf_old });
+                    weights.prefetch_embedding(if WHITE { full_swap_id(pf_new) } else { pf_new });
+                }
+                let old_id = self.old_ids[k];
+                let new_id = self.new_ids[k];
+                weights.add_embedding_delta_to(
+                    if WHITE { full_swap_id(old_id) } else { old_id },
+                    if WHITE { full_swap_id(new_id) } else { new_id },
+                    raw_cell,
+                );
+            }
+            profile.add_recompute(numeric_start);
+
+            let aggregate_start = EvalStateStepProfile::start(profile_enabled);
+            refresh_quantized_cell_activation_dim32(
+                raw_cell,
+                &mut cell_buf[cell_off..cell_off + 32],
+                features,
+                cell,
+            );
+            profile.add_aggregate(aggregate_start);
+
+            site_idx += 1;
+            i = end;
+        }
+        debug_assert_eq!(self.site_len, site_idx as u8);
+        *mat_flag = true;
+    }
+}
+
+struct FullVocabDeltaJournal {
+    logical: Vec<[u32; 4]>,
+    frames: Vec<FullDeltaFrame>,
+    depth: usize,
+    resolved_depth: usize,
+    materialized_depth_black: usize,
+    materialized_depth_white: usize,
+}
+
+impl FullVocabDeltaJournal {
+    fn new() -> Self {
+        Self {
+            logical: vec![[0u32; 4]; NUM_CELLS],
+            frames: Vec::with_capacity(32),
+            depth: 0,
+            resolved_depth: 0,
+            materialized_depth_black: 0,
+            materialized_depth_white: 0,
+        }
+    }
+
+    fn reset(&mut self, board: &Board) {
+        for (cell, ids) in self.logical.iter_mut().enumerate() {
+            *ids = full_ids_for_cell(&board.black, &board.white, cell);
+        }
+        self.depth = 0;
+        self.resolved_depth = 0;
+        self.materialized_depth_black = 0;
+        self.materialized_depth_white = 0;
+    }
+
+    fn push_after(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        _dirty: &[usize],
+        board_search_state: Option<&BoardSearchState>,
+    ) -> usize {
+        let dir_entries = dirty_dir_list_cached(mv);
+        let packed_state = board_search_state.filter(|state| state.packed_line_windows_enabled());
+        debug_assert!(packed_state.is_none_or(|state| state.is_synchronized(board)));
+
+        if let Some(state) = packed_state {
+            if self.depth == self.frames.len() {
+                self.frames.push(FullDeltaFrame::default());
+            }
+            let frame = &mut self.frames[self.depth];
+            frame.deltas_resolved = false;
+            frame.materialized_black = false;
+            frame.materialized_white = false;
+            frame.sites_built = false;
+            frame.delta_len = 0;
+            frame.site_len = 0;
+            for (k, entry) in dir_entries.iter().enumerate() {
+                frame.pending_cells[k] = entry.cell;
+                frame.pending_dirs[k] = entry.dir;
+                frame.pending_packed[k] = state
+                    .packed_line_window(entry.cell as usize, entry.dir as usize)
+                    .expect("enabled packed windows");
+            }
+            frame.pending_len = dir_entries.len() as u8;
+            self.depth += 1;
+            return dir_entries.len();
+        }
+
+        self.resolve_deltas_up_to(self.depth);
+        if self.depth == self.frames.len() {
+            self.frames.push(FullDeltaFrame::default());
+        }
+        let frame = &mut self.frames[self.depth];
+        frame.deltas_resolved = true;
+        frame.materialized_black = false;
+        frame.materialized_white = false;
+        frame.sites_built = false;
+        frame.pending_len = 0;
+        frame.delta_len = 0;
+        frame.site_len = 0;
+        frame.dirty_region_mask = 0;
+        for entry in dir_entries {
+            let cell = entry.cell as usize;
+            let dir = entry.dir as usize;
+            let new_id = full_id_for_cell_dir(&board.black, &board.white, cell, dir);
+            let old_id = self.logical[cell][dir];
+            if new_id != old_id {
+                frame.push_delta(cell, entry.dir, old_id, new_id);
+                self.logical[cell][dir] = new_id;
+            }
+        }
+        self.depth += 1;
+        self.resolved_depth = self.depth;
+        frame.delta_len as usize
+    }
+
+    fn resolve_deltas_up_to(&mut self, target_depth: usize) {
+        while self.resolved_depth < target_depth {
+            let frame = &mut self.frames[self.resolved_depth];
+            if !frame.deltas_resolved {
+                let pending_len = frame.pending_len as usize;
+                for k in 0..pending_len {
+                    let cell = frame.pending_cells[k] as usize;
+                    let dir_u8 = frame.pending_dirs[k];
+                    let dir = dir_u8 as usize;
+                    let new_id = full_lookup_id(frame.pending_packed[k]);
+                    let old_id = self.logical[cell][dir];
+                    if new_id != old_id {
+                        frame.push_delta(cell, dir_u8, old_id, new_id);
+                        self.logical[cell][dir] = new_id;
+                    }
+                }
+                frame.deltas_resolved = true;
+            }
+            self.resolved_depth += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_1ply_readonly_side<W: QuantizedCodebookAccess, const WHITE: bool>(
+        &self,
+        weights: &W,
+        raw: &[i32],
+        cell_buf: &[i32],
+        features: &[i32],
+        profile: &mut EvalStateStepProfile,
+        profile_enabled: bool,
+    ) -> f32 {
+        let frame = &self.frames[self.depth - 1];
+        let mut temp_features = [0i32; REGIONS * 32];
+        temp_features.copy_from_slice(features);
+
+        let mut stack_cells = [0u16; MAX_DIRECTION_DELTAS];
+        let mut stack_old = [0u32; MAX_DIRECTION_DELTAS];
+        let mut stack_new = [0u32; MAX_DIRECTION_DELTAS];
+        let (cells, old_ids, new_ids, dlen): (&[u16], &[u32], &[u32], usize) =
+            if !frame.deltas_resolved {
+                let mut len = 0usize;
+                for k in 0..frame.pending_len as usize {
+                    let cell = frame.pending_cells[k] as usize;
+                    let dir = frame.pending_dirs[k] as usize;
+                    let new_id = full_lookup_id(frame.pending_packed[k]);
+                    let old_id = self.logical[cell][dir];
+                    if new_id != old_id {
+                        stack_cells[len] = cell as u16;
+                        stack_old[len] = old_id;
+                        stack_new[len] = new_id;
+                        len += 1;
+                    }
+                }
+                (&stack_cells, &stack_old, &stack_new, len)
+            } else {
+                (
+                    &frame.delta_cells,
+                    &frame.old_ids,
+                    &frame.new_ids,
+                    frame.delta_len as usize,
+                )
+            };
+
+        let mut i = 0usize;
+        while i < dlen {
+            let cell = cells[i] as usize;
+            let mut end = i + 1;
+            while end < dlen && cells[end] as usize == cell {
+                end += 1;
+            }
+            let cell_off = cell * 32;
+            let mut tmp_raw = [0i32; 32];
+            tmp_raw.copy_from_slice(&raw[cell_off..cell_off + 32]);
+
+            let numeric_start = EvalStateStepProfile::start(profile_enabled);
+            for k in i..end {
+                if k + 3 < dlen {
+                    let pf_old = old_ids[k + 3];
+                    let pf_new = new_ids[k + 3];
+                    weights.prefetch_embedding(if WHITE { full_swap_id(pf_old) } else { pf_old });
+                    weights.prefetch_embedding(if WHITE { full_swap_id(pf_new) } else { pf_new });
+                }
+                let old_id = old_ids[k];
+                let new_id = new_ids[k];
+                weights.add_embedding_delta_to(
+                    if WHITE { full_swap_id(old_id) } else { old_id },
+                    if WHITE { full_swap_id(new_id) } else { new_id },
+                    &mut tmp_raw,
+                );
+            }
+            profile.add_recompute(numeric_start);
+
+            let aggregate_start = EvalStateStepProfile::start(profile_enabled);
+            add_quantized_cell_delta_readonly_dim32(
+                &tmp_raw,
+                &cell_buf[cell_off..cell_off + 32],
+                &mut temp_features,
+                cell,
+            );
+            profile.add_aggregate(aggregate_start);
+
+            i = end;
+        }
+
+        let start = EvalStateStepProfile::start(profile_enabled);
+        let value = quant_value_from_features(&temp_features, weights);
+        profile.add_forward(start);
+        value
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_pending_for_color<W: QuantizedCodebookAccess>(
+        &mut self,
+        color: Stone,
+        weights: &W,
+        raw_black: &mut [i32],
+        raw_white: &mut [i32],
+        cell_black: &mut [i32],
+        cell_white: &mut [i32],
+        features_black: &mut [i32],
+        features_white: &mut [i32],
+        profile: &mut EvalStateStepProfile,
+        profile_enabled: bool,
+    ) {
+        debug_assert_eq!(weights.dim(), 32);
+        debug_assert_eq!(features_black.len(), REGIONS * 32);
+        debug_assert_eq!(features_white.len(), REGIONS * 32);
+        self.resolve_deltas_up_to(self.depth);
+        match color {
+            Stone::Black => {
+                while self.materialized_depth_black < self.depth {
+                    self.frames[self.materialized_depth_black].materialize_side::<W, false>(
+                        weights,
+                        raw_black,
+                        cell_black,
+                        features_black,
+                        profile,
+                        profile_enabled,
+                    );
+                    self.materialized_depth_black += 1;
+                }
+            }
+            Stone::White => {
+                while self.materialized_depth_white < self.depth {
+                    self.frames[self.materialized_depth_white].materialize_side::<W, true>(
+                        weights,
+                        raw_white,
+                        cell_white,
+                        features_white,
+                        profile,
+                        profile_enabled,
+                    );
+                    self.materialized_depth_white += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_pending<W: QuantizedCodebookAccess>(
+        &mut self,
+        weights: &W,
+        raw_black: &mut [i32],
+        raw_white: &mut [i32],
+        cell_black: &mut [i32],
+        cell_white: &mut [i32],
+        features_black: &mut [i32],
+        features_white: &mut [i32],
+        profile: &mut EvalStateStepProfile,
+        profile_enabled: bool,
+    ) {
+        self.materialize_pending_for_color(
+            Stone::Black,
+            weights,
+            raw_black,
+            raw_white,
+            cell_black,
+            cell_white,
+            features_black,
+            features_white,
+            profile,
+            profile_enabled,
+        );
+        self.materialize_pending_for_color(
+            Stone::White,
+            weights,
+            raw_black,
+            raw_white,
+            cell_black,
+            cell_white,
+            features_black,
+            features_white,
+            profile,
+            profile_enabled,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pop(
+        &mut self,
+        raw_black: &mut [i32],
+        raw_white: &mut [i32],
+        cell_black: &mut [i32],
+        cell_white: &mut [i32],
+        features_black: &mut [i32],
+        features_white: &mut [i32],
+        profile: &mut EvalStateStepProfile,
+        profile_enabled: bool,
+    ) -> Option<usize> {
+        if self.depth == 0 {
+            return None;
+        }
+        self.depth -= 1;
+        let frame = &self.frames[self.depth];
+        if !frame.deltas_resolved {
+            debug_assert!(!frame.materialized_black && !frame.materialized_white);
+            return Some(frame.pending_len as usize);
+        }
+        self.resolved_depth -= 1;
+        let delta_len = frame.delta_len as usize;
+        for k in (0..delta_len).rev() {
+            let cell = frame.delta_cells[k] as usize;
+            let dir = frame.delta_dirs[k] as usize;
+            self.logical[cell][dir] = frame.old_ids[k];
+        }
+        if frame.materialized_black {
+            self.materialized_depth_black -= 1;
+            let aggregate_start = EvalStateStepProfile::start(profile_enabled);
+            let mut rem = frame.dirty_region_mask;
+            while rem != 0 {
+                let r = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let off = r * 32;
+                features_black[off..off + 32].copy_from_slice(&frame.old_features_black[off..off + 32]);
+            }
+            profile.add_aggregate(aggregate_start);
+
+            let restore_start = EvalStateStepProfile::start(profile_enabled);
+            for s in 0..frame.site_len as usize {
+                let cell = frame.site_cells[s] as usize;
+                let cell_off = cell * 32;
+                restore_quantized_cell_dim32(
+                    &frame.old_raw_black[s],
+                    &mut raw_black[cell_off..cell_off + 32],
+                    &mut cell_black[cell_off..cell_off + 32],
+                );
+            }
+            profile.add_restore(restore_start);
+        }
+        if frame.materialized_white {
+            self.materialized_depth_white -= 1;
+            let aggregate_start = EvalStateStepProfile::start(profile_enabled);
+            let mut rem = frame.dirty_region_mask;
+            while rem != 0 {
+                let r = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let off = r * 32;
+                features_white[off..off + 32].copy_from_slice(&frame.old_features_white[off..off + 32]);
+            }
+            profile.add_aggregate(aggregate_start);
+
+            let restore_start = EvalStateStepProfile::start(profile_enabled);
+            for s in 0..frame.site_len as usize {
+                let cell = frame.site_cells[s] as usize;
+                let cell_off = cell * 32;
+                restore_quantized_cell_dim32(
+                    &frame.old_raw_white[s],
+                    &mut raw_white[cell_off..cell_off + 32],
+                    &mut cell_white[cell_off..cell_off + 32],
+                );
+            }
+            profile.add_restore(restore_start);
+        }
+        Some(delta_len)
+    }
 }
 
 impl PatternJournal {
-    fn new(full_vocab: bool) -> Self {
-        if full_vocab {
+    fn new(dim: usize, full_vocab: bool) -> Self {
+        if full_vocab && dim == 32 {
+            Self::FullFast(Box::new(FullVocabDeltaJournal::new()))
+        } else if full_vocab {
             Self::Full {
                 journal: ReversibleTokenJournal::new(NUM_CELLS, NUM_CELLS),
                 scratch: vec![[0u32; 4]; NUM_CELLS],
@@ -1260,6 +1875,7 @@ impl PatternJournal {
                 }
                 journal.reset(scratch);
             }
+            Self::FullFast(journal) => journal.reset(board),
         }
     }
 
@@ -1276,18 +1892,12 @@ impl PatternJournal {
             Self::Full { journal, scratch } => {
                 let packed = board_search_state.filter(|state| state.packed_line_windows_enabled());
                 debug_assert!(packed.is_none_or(|state| state.is_synchronized(board)));
-                // Reuse the Board's raw Black-relative packed window.
                 let directional_id = |cell, dir| match packed {
                     Some(state) => full_lookup_id(
                         state.packed_line_window(cell, dir).expect("enabled packed windows"),
                     ),
                     None => full_id_for_cell_dir(&board.black, &board.white, cell, dir),
                 };
-                // A stone changes only the windows that contain it: for a dirty cell on one of the
-                // four lines through the move, just that line's direction. Re-reading the other
-                // three windows (as the full recompute did) cost about a quarter of search time.
-                // `scratch` is not rolled back on pop; the journal's logical ids are, so the three
-                // untouched lanes of each dirty cell are taken from there.
                 let logical = journal.logical_tokens();
                 let (mr, mc) = ((mv / BOARD_SIZE) as i32, (mv % BOARD_SIZE) as i32);
                 for &cell in dirty {
@@ -1302,7 +1912,6 @@ impl PatternJournal {
                     }
                     let dr = (cell / BOARD_SIZE) as i32 - mr;
                     let dc = (cell % BOARD_SIZE) as i32 - mc;
-                    // Direction order of `full_ids_for_cell`: horizontal, vertical, diagonal, anti-diagonal.
                     let dir = if dr == 0 {
                         0
                     } else if dc == 0 {
@@ -1318,6 +1927,7 @@ impl PatternJournal {
                 }
                 journal.push_after(scratch, dirty)
             }
+            Self::FullFast(journal) => journal.push_after(board, mv, dirty, board_search_state),
         }
     }
 
@@ -1325,30 +1935,16 @@ impl PatternJournal {
         match self {
             Self::Legacy(journal) => journal.depth(),
             Self::Full { journal, .. } => journal.depth(),
+            Self::FullFast(journal) => journal.depth,
         }
     }
 
-    fn materialized_depth(&self) -> usize {
+    #[inline]
+    fn logical_full_tokens(&self) -> Option<&[[u32; 4]]> {
         match self {
-            Self::Legacy(journal) => journal.materialized_depth(),
-            Self::Full { journal, .. } => journal.materialized_depth(),
-        }
-    }
-
-    fn materialize_pending<S: TokenDeltaSink<u16> + TokenDeltaSink<u32>>(&mut self, sink: &mut S) {
-        match self {
-            Self::Legacy(journal) => journal.materialize_pending(sink),
-            Self::Full { journal, .. } => journal.materialize_pending(sink),
-        }
-    }
-
-    fn pop<S: TokenDeltaSink<u16> + TokenDeltaSink<u32>>(
-        &mut self,
-        sink: &mut S,
-    ) -> Option<cb2vec::TokenDeltaPop> {
-        match self {
-            Self::Legacy(journal) => journal.pop(sink),
-            Self::Full { journal, .. } => journal.pop(sink),
+            Self::Full { journal, .. } => Some(journal.logical_tokens()),
+            Self::FullFast(journal) => (journal.resolved_depth == journal.depth).then_some(&journal.logical),
+            Self::Legacy(_) => None,
         }
     }
 }
@@ -1358,7 +1954,7 @@ impl QuantDirectionalDeltaState {
         Self {
             raw_black: vec![0; NUM_CELLS * dim],
             raw_white: vec![0; NUM_CELLS * dim],
-            journal: PatternJournal::new(full_vocab),
+            journal: PatternJournal::new(dim, full_vocab),
         }
     }
 
@@ -1366,16 +1962,17 @@ impl QuantDirectionalDeltaState {
     fn logical_pattern_ids(&self) -> &[[u16; 4]] {
         match &self.journal {
             PatternJournal::Legacy(journal) => journal.logical_tokens(),
-            PatternJournal::Full { .. } => panic!("full-vocabulary journal holds u32 ids"),
+            PatternJournal::Full { .. } | PatternJournal::FullFast(_) => {
+                panic!("full-vocabulary journal holds u32 ids")
+            }
         }
     }
 
     #[cfg(test)]
     fn logical_full_pattern_ids(&self) -> &[[u32; 4]] {
-        match &self.journal {
-            PatternJournal::Full { journal, .. } => journal.logical_tokens(),
-            PatternJournal::Legacy(_) => panic!("legacy journal holds u16 ids"),
-        }
+        self.journal
+            .logical_full_tokens()
+            .expect("legacy journal holds u16 ids")
     }
 }
 
@@ -1698,8 +2295,7 @@ impl IncrementalQuantizedCodebookEval {
             ..EvalStateStepProfile::default()
         };
         let start = EvalStateStepProfile::start(profile_enabled);
-        static CELLS: OnceLock<Vec<Vec<usize>>> = OnceLock::new();
-        let dirty = &CELLS.get_or_init(|| (0..NUM_CELLS).map(dirty_cells_for_move).collect())[mv];
+        let dirty = dirty_cells_cached(mv);
         profile.add_dirty_list(start);
         debug_assert!(dirty.len() <= MAX_DIRTY_CELLS);
 
@@ -1717,13 +2313,14 @@ impl IncrementalQuantizedCodebookEval {
         profile
     }
 
-    fn materialize_pending<W: QuantizedCodebookAccess>(
+    fn materialize_pending_for_color<W: QuantizedCodebookAccess>(
         &mut self,
+        color: Option<Stone>,
         weights: &W,
         profile_enabled: bool,
     ) -> EvalStateStepProfile {
         if self.directional_delta.is_some() {
-            return self.materialize_pending_directional_delta(weights, profile_enabled);
+            return self.materialize_pending_directional_delta(color, weights, profile_enabled);
         }
         let mut profile = EvalStateStepProfile::default();
         let dim = weights.dim();
@@ -1805,6 +2402,7 @@ impl IncrementalQuantizedCodebookEval {
 
     fn materialize_pending_directional_delta<W: QuantizedCodebookAccess>(
         &mut self,
+        color: Option<Stone>,
         weights: &W,
         profile_enabled: bool,
     ) -> EvalStateStepProfile {
@@ -1826,19 +2424,66 @@ impl IncrementalQuantizedCodebookEval {
             journal,
             ..
         } = state;
-        let mut sink = QuantizedCodebookTokenSink::new(
-            weights,
-            raw_black,
-            raw_white,
-            cell_black,
-            cell_white,
-            features_black,
-            features_white,
-            &mut profile,
-            profile_enabled,
-            false,
-        );
-        journal.materialize_pending(&mut sink);
+        match journal {
+            PatternJournal::FullFast(fast) => {
+                if let Some(side) = color {
+                    fast.materialize_pending_for_color(
+                        side,
+                        weights,
+                        raw_black,
+                        raw_white,
+                        cell_black,
+                        cell_white,
+                        features_black,
+                        features_white,
+                        &mut profile,
+                        profile_enabled,
+                    );
+                } else {
+                    fast.materialize_pending(
+                        weights,
+                        raw_black,
+                        raw_white,
+                        cell_black,
+                        cell_white,
+                        features_black,
+                        features_white,
+                        &mut profile,
+                        profile_enabled,
+                    );
+                }
+            }
+            PatternJournal::Legacy(j) => {
+                let mut sink = QuantizedCodebookTokenSink::new(
+                    weights,
+                    raw_black,
+                    raw_white,
+                    cell_black,
+                    cell_white,
+                    features_black,
+                    features_white,
+                    &mut profile,
+                    profile_enabled,
+                    false,
+                );
+                j.materialize_pending(&mut sink);
+            }
+            PatternJournal::Full { journal: j, .. } => {
+                let mut sink = QuantizedCodebookTokenSink::new(
+                    weights,
+                    raw_black,
+                    raw_white,
+                    cell_black,
+                    cell_white,
+                    features_black,
+                    features_white,
+                    &mut profile,
+                    profile_enabled,
+                    false,
+                );
+                j.materialize_pending(&mut sink);
+            }
+        }
         profile
     }
 
@@ -1926,29 +2571,72 @@ impl IncrementalQuantizedCodebookEval {
             journal,
             ..
         } = state;
-        let mut sink = QuantizedCodebookTokenSink::new(
-            weights,
-            raw_black,
-            raw_white,
-            cell_black,
-            cell_white,
-            features_black,
-            features_white,
-            &mut profile,
-            profile_enabled,
-            true,
-        );
-        let popped = journal.pop(&mut sink).expect("TokenDelta stack underflow");
-        debug_assert!(popped.deltas() <= MAX_DIRECTION_DELTAS);
-        debug_assert!(journal.materialized_depth() <= journal.depth());
+        match journal {
+            PatternJournal::FullFast(fast) => {
+                let deltas = fast
+                    .pop(
+                        raw_black,
+                        raw_white,
+                        cell_black,
+                        cell_white,
+                        features_black,
+                        features_white,
+                        &mut profile,
+                        profile_enabled,
+                    )
+                    .expect("TokenDelta stack underflow");
+                debug_assert!(deltas <= MAX_DIRECTION_DELTAS);
+                debug_assert!(fast.resolved_depth <= fast.depth);
+                debug_assert!(fast.materialized_depth_black <= fast.resolved_depth);
+                debug_assert!(fast.materialized_depth_white <= fast.resolved_depth);
+            }
+            PatternJournal::Legacy(j) => {
+                let mut sink = QuantizedCodebookTokenSink::new(
+                    weights,
+                    raw_black,
+                    raw_white,
+                    cell_black,
+                    cell_white,
+                    features_black,
+                    features_white,
+                    &mut profile,
+                    profile_enabled,
+                    true,
+                );
+                let popped = j.pop(&mut sink).expect("TokenDelta stack underflow");
+                debug_assert!(popped.deltas() <= MAX_DIRECTION_DELTAS);
+                debug_assert!(j.materialized_depth() <= j.depth());
+            }
+            PatternJournal::Full { journal: j, .. } => {
+                let mut sink = QuantizedCodebookTokenSink::new(
+                    weights,
+                    raw_black,
+                    raw_white,
+                    cell_black,
+                    cell_white,
+                    features_black,
+                    features_white,
+                    &mut profile,
+                    profile_enabled,
+                    true,
+                );
+                let popped = j.pop(&mut sink).expect("TokenDelta stack underflow");
+                debug_assert!(popped.deltas() <= MAX_DIRECTION_DELTAS);
+                debug_assert!(j.materialized_depth() <= j.depth());
+            }
+        }
         self.last_dirty_cells = 0;
         self.last_direction_deltas = 0;
         profile
     }
 
     /// Materialise pending updates so that [`Self::policy_move_inputs_with_access`] reads current cells.
-    pub(crate) fn materialize_for_policy<W: QuantizedCodebookAccess>(&mut self, weights: &W) {
-        let _ = self.materialize_pending(weights, false);
+    pub(crate) fn materialize_for_policy<W: QuantizedCodebookAccess>(
+        &mut self,
+        color: Stone,
+        weights: &W,
+    ) {
+        let _ = self.materialize_pending_for_color(Some(color), weights, false);
     }
 
     /// The per-move policy inputs of empty `cell` (side-to-move perspective), `6·dim + 21` floats; see
@@ -1979,34 +2667,198 @@ impl IncrementalQuantizedCodebookEval {
         out[dim] = 1.0; // empty plane (only empty cells are scored)
         let dir_base = dim + 3;
         let pair_base = dir_base + 4 * dim;
-        let mut row = vec![0i32; dim];
-        let mut sum = vec![0f32; dim];
-        let mut sq = vec![0f32; dim];
         let ids = if full_vocab {
-            match self.directional_delta.as_ref().map(|s| &s.journal) {
-                Some(PatternJournal::Full { journal, .. }) => journal.logical_tokens()[cell],
-                _ => ids_for_cell(board, cell, full_vocab),
-            }
+            self.directional_delta
+                .as_ref()
+                .and_then(|s| s.journal.logical_full_tokens())
+                .map_or_else(|| ids_for_cell(board, cell, full_vocab), |t| t[cell])
         } else {
             ids_for_cell(board, cell, full_vocab)
         };
-        for (k, id) in ids.into_iter().enumerate() {
-            let id = if white { swap_id(id, full_vocab) } else { id };
-            row.fill(0);
-            weights.add_embedding_to(id, &mut row);
-            for d in 0..dim {
-                let e = row[d] as f32 * dequant;
-                out[dir_base + k * dim + d] = e.max(0.0);
-                sum[d] += e;
-                sq[d] += e * e;
+        if dim == 32 {
+            let mut row = [0i32; 32];
+            let mut sum = [0f32; 32];
+            let mut sq = [0f32; 32];
+            for (k, id) in ids.into_iter().enumerate() {
+                let id = if white { swap_id(id, full_vocab) } else { id };
+                row.fill(0);
+                weights.add_embedding_to(id, &mut row);
+                for d in 0..32 {
+                    let e = row[d] as f32 * dequant;
+                    out[dir_base + k * 32 + d] = e.max(0.0);
+                    sum[d] += e;
+                    sq[d] += e * e;
+                }
             }
-        }
-        for d in 0..dim {
-            out[pair_base + d] = 0.5 * (sum[d] * sum[d] - sq[d]);
+            for d in 0..32 {
+                out[pair_base + d] = 0.5 * (sum[d] * sum[d] - sq[d]);
+            }
+        } else {
+            let mut row = vec![0i32; dim];
+            let mut sum = vec![0f32; dim];
+            let mut sq = vec![0f32; dim];
+            for (k, id) in ids.into_iter().enumerate() {
+                let id = if white { swap_id(id, full_vocab) } else { id };
+                row.fill(0);
+                weights.add_embedding_to(id, &mut row);
+                for d in 0..dim {
+                    let e = row[d] as f32 * dequant;
+                    out[dir_base + k * dim + d] = e.max(0.0);
+                    sum[d] += e;
+                    sq[d] += e * e;
+                }
+            }
+            for d in 0..dim {
+                out[pair_base + d] = 0.5 * (sum[d] * sum[d] - sq[d]);
+            }
         }
         let thr = pair_base + dim;
         out[thr + my_kind as usize] = 1.0;
         out[thr + 9 + opp_kind as usize] = 1.0;
+    }
+
+    /// Score a quiet empty cell directly with zero heap allocations on `dim == 32` codebooks.
+    pub(crate) fn score_policy_quiet_with_access<W: QuantizedCodebookAccess>(
+        &self,
+        board: &Board,
+        weights: &W,
+        cell: usize,
+        model: &engine::policy_move::PolicyMove,
+        input_buf: &mut Vec<f32>,
+        hidden_buf: &mut Vec<f32>,
+    ) -> f32 {
+        if weights.dim() == 32 && model.is_quiet_dim32_width16() {
+            let dequant = 1.0 / weights.embedding_scale() as f32;
+            let full_vocab = weights.is_full_vocab();
+            let white = board.side_to_move == Stone::White;
+            let cells = if white {
+                &self.cell_white
+            } else {
+                &self.cell_black
+            };
+            let ids = if full_vocab {
+                self.directional_delta
+                    .as_ref()
+                    .and_then(|s| s.journal.logical_full_tokens())
+                    .map_or_else(|| ids_for_cell(board, cell, full_vocab), |t| t[cell])
+            } else {
+                ids_for_cell(board, cell, full_vocab)
+            };
+            let swapped_ids: [u32; 4] = if white {
+                [
+                    swap_id(ids[0], full_vocab),
+                    swap_id(ids[1], full_vocab),
+                    swap_id(ids[2], full_vocab),
+                    swap_id(ids[3], full_vocab),
+                ]
+            } else {
+                ids
+            };
+            for &id in &swapped_ids {
+                weights.prefetch_embedding(id);
+            }
+            let cell_slice = &cells[cell * 32..cell * 32 + 32];
+            let mut a_c = [0f32; 32];
+            let mut dir_relu = [[0f32; 32]; 4];
+            let mut pair = [0f32; 32];
+            let mut row = [0i32; 32];
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                use std::arch::x86_64::*;
+                // SAFETY: all local/cell slices have length 32 and target_feature="avx2".
+                unsafe {
+                    let v_dequant = _mm256_set1_ps(dequant);
+                    let v_zero = _mm256_setzero_ps();
+                    for chunk in 0..4 {
+                        let off = chunk * 8;
+                        let ci = _mm256_loadu_si256(cell_slice.as_ptr().add(off) as *const __m256i);
+                        let cf = _mm256_mul_ps(_mm256_cvtepi32_ps(ci), v_dequant);
+                        _mm256_storeu_ps(a_c.as_mut_ptr().add(off), cf);
+                    }
+                    let mut sum0 = v_zero;
+                    let mut sum1 = v_zero;
+                    let mut sum2 = v_zero;
+                    let mut sum3 = v_zero;
+                    let mut sq0 = v_zero;
+                    let mut sq1 = v_zero;
+                    let mut sq2 = v_zero;
+                    let mut sq3 = v_zero;
+                    for (k, &id) in swapped_ids.iter().enumerate() {
+                        row.fill(0);
+                        weights.add_embedding_to(id, &mut row);
+                        let r0 = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(row.as_ptr() as *const __m256i)),
+                            v_dequant,
+                        );
+                        let r1 = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(row.as_ptr().add(8) as *const __m256i)),
+                            v_dequant,
+                        );
+                        let r2 = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(row.as_ptr().add(16) as *const __m256i)),
+                            v_dequant,
+                        );
+                        let r3 = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(row.as_ptr().add(24) as *const __m256i)),
+                            v_dequant,
+                        );
+                        _mm256_storeu_ps(dir_relu[k].as_mut_ptr(), _mm256_max_ps(r0, v_zero));
+                        _mm256_storeu_ps(dir_relu[k].as_mut_ptr().add(8), _mm256_max_ps(r1, v_zero));
+                        _mm256_storeu_ps(dir_relu[k].as_mut_ptr().add(16), _mm256_max_ps(r2, v_zero));
+                        _mm256_storeu_ps(dir_relu[k].as_mut_ptr().add(24), _mm256_max_ps(r3, v_zero));
+                        sum0 = _mm256_add_ps(sum0, r0);
+                        sum1 = _mm256_add_ps(sum1, r1);
+                        sum2 = _mm256_add_ps(sum2, r2);
+                        sum3 = _mm256_add_ps(sum3, r3);
+                        sq0 = _mm256_add_ps(sq0, _mm256_mul_ps(r0, r0));
+                        sq1 = _mm256_add_ps(sq1, _mm256_mul_ps(r1, r1));
+                        sq2 = _mm256_add_ps(sq2, _mm256_mul_ps(r2, r2));
+                        sq3 = _mm256_add_ps(sq3, _mm256_mul_ps(r3, r3));
+                    }
+                    let v_half = _mm256_set1_ps(0.5);
+                    _mm256_storeu_ps(
+                        pair.as_mut_ptr(),
+                        _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_mul_ps(sum0, sum0), sq0)),
+                    );
+                    _mm256_storeu_ps(
+                        pair.as_mut_ptr().add(8),
+                        _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_mul_ps(sum1, sum1), sq1)),
+                    );
+                    _mm256_storeu_ps(
+                        pair.as_mut_ptr().add(16),
+                        _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_mul_ps(sum2, sum2), sq2)),
+                    );
+                    _mm256_storeu_ps(
+                        pair.as_mut_ptr().add(24),
+                        _mm256_mul_ps(v_half, _mm256_sub_ps(_mm256_mul_ps(sum3, sum3), sq3)),
+                    );
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            {
+                for d in 0..32 {
+                    a_c[d] = cell_slice[d] as f32 * dequant;
+                }
+                let mut sum = [0f32; 32];
+                let mut sq = [0f32; 32];
+                for (k, &id) in swapped_ids.iter().enumerate() {
+                    row.fill(0);
+                    weights.add_embedding_to(id, &mut row);
+                    for d in 0..32 {
+                        let e = row[d] as f32 * dequant;
+                        dir_relu[k][d] = e.max(0.0);
+                        sum[d] += e;
+                        sq[d] += e * e;
+                    }
+                }
+                for d in 0..32 {
+                    pair[d] = 0.5 * (sum[d] * sum[d] - sq[d]);
+                }
+            }
+            return model.score_quiet_dim32(&a_c, &dir_relu, &pair);
+        }
+        self.policy_move_inputs_with_access(board, weights, cell, 0, 0, input_buf);
+        model.score(input_buf, hidden_buf)
     }
 
     pub fn value(&mut self, board: &Board, weights: &QuantizedCodebookWeights) -> f32 {
@@ -2028,7 +2880,41 @@ impl IncrementalQuantizedCodebookEval {
         weights: &W,
         profile_enabled: bool,
     ) -> (f32, EvalStateStepProfile) {
-        let mut profile = self.materialize_pending(weights, profile_enabled);
+        if let Some(state) = self.directional_delta.as_ref() {
+            if let PatternJournal::FullFast(fast) = &state.journal {
+                if fast.depth > 0 {
+                    match board.side_to_move {
+                        Stone::Black if fast.materialized_depth_black + 1 == fast.depth => {
+                            let mut profile = EvalStateStepProfile::default();
+                            let value = fast.eval_1ply_readonly_side::<W, false>(
+                                weights,
+                                &state.raw_black,
+                                &self.cell_black,
+                                &self.features_black,
+                                &mut profile,
+                                profile_enabled,
+                            );
+                            return (value, profile);
+                        }
+                        Stone::White if fast.materialized_depth_white + 1 == fast.depth => {
+                            let mut profile = EvalStateStepProfile::default();
+                            let value = fast.eval_1ply_readonly_side::<W, true>(
+                                weights,
+                                &state.raw_white,
+                                &self.cell_white,
+                                &self.features_white,
+                                &mut profile,
+                                profile_enabled,
+                            );
+                            return (value, profile);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut profile =
+            self.materialize_pending_for_color(Some(board.side_to_move), weights, profile_enabled);
         let features = match board.side_to_move {
             Stone::Black => &self.features_black,
             Stone::White => &self.features_white,
@@ -2082,7 +2968,7 @@ impl IncrementalQuantizedCodebookEval {
             return Err("white root ordering codebook shape mismatch".to_string());
         }
 
-        let _ = self.materialize_pending(weights, false);
+        let _ = self.materialize_pending_for_color(Some(perspective), weights, false);
         let features = match perspective {
             Stone::Black => &self.features_black,
             Stone::White => &self.features_white,
@@ -2136,6 +3022,12 @@ pub fn evaluate_full_factored_quantized_for_audit(
     let mut inc = IncrementalQuantizedCodebookEval::new_with_access(weights, false);
     inc.refresh_with_access(board, weights);
     inc.value_profiled_with_access(board, weights, false).0
+}
+
+#[inline]
+pub(crate) fn dirty_cells_cached(mv: Move) -> &'static [usize] {
+    static CELLS: OnceLock<Vec<Vec<usize>>> = OnceLock::new();
+    &CELLS.get_or_init(|| (0..NUM_CELLS).map(dirty_cells_for_move).collect())[mv]
 }
 
 pub fn dirty_cells_for_move(mv: Move) -> Vec<usize> {
@@ -2257,6 +3149,158 @@ fn apply_quantized_token_delta_to_raw<W: QuantizedCodebookAccess>(
         (old_pattern_id, new_pattern_id)
     };
     weights.add_embedding_delta_to(old_pattern_id, new_pattern_id, raw);
+}
+
+#[inline(always)]
+fn add_quantized_cell_delta_readonly_dim32(
+    raw_cell: &[i32; 32],
+    old_activated_cell: &[i32],
+    features: &mut [i32; REGIONS * 32],
+    cell: usize,
+) {
+    let feature_base = region_of_cell(cell) * 32;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        debug_assert!(old_activated_cell.len() >= 32 && feature_base + 32 <= features.len());
+        // SAFETY: lengths checked and compiled with target_feature = "avx2".
+        unsafe {
+            add_quantized_cell_delta_readonly_dim32_avx2(
+                raw_cell.as_ptr(),
+                old_activated_cell.as_ptr(),
+                features.as_mut_ptr().add(feature_base),
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for d in 0..32 {
+        features[feature_base + d] += raw_cell[d].max(0) - old_activated_cell[d];
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn add_quantized_cell_delta_readonly_dim32_avx2(
+    raw_cell: *const i32,
+    old_activated_cell: *const i32,
+    features: *mut i32,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        for chunk in 0..4 {
+            let off = chunk * 8;
+            let raw = _mm256_loadu_si256(raw_cell.add(off) as *const __m256i);
+            let new_val = _mm256_max_epi32(raw, zero);
+            let old_val = _mm256_loadu_si256(old_activated_cell.add(off) as *const __m256i);
+            let diff = _mm256_sub_epi32(new_val, old_val);
+            let feat = _mm256_loadu_si256(features.add(off) as *const __m256i);
+            _mm256_storeu_si256(features.add(off) as *mut __m256i, _mm256_add_epi32(feat, diff));
+        }
+    }
+}
+
+#[inline(always)]
+fn refresh_quantized_cell_activation_dim32(
+    raw_cell: &[i32],
+    activated_cell: &mut [i32],
+    features: &mut [i32],
+    cell: usize,
+) {
+    let region = region_of_cell(cell);
+    let feature_base = region * 32;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        assert!(raw_cell.len() >= 32 && activated_cell.len() >= 32 && feature_base + 32 <= features.len());
+        // SAFETY: lengths verified above and compiled with target_feature = "avx2".
+        unsafe {
+            refresh_quantized_cell_activation_dim32_avx2(
+                raw_cell.as_ptr(),
+                activated_cell.as_mut_ptr(),
+                features.as_mut_ptr().add(feature_base),
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for d in 0..32 {
+        let new_value = raw_cell[d].max(0);
+        let old_value = activated_cell[d];
+        activated_cell[d] = new_value;
+        features[feature_base + d] += new_value - old_value;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn refresh_quantized_cell_activation_dim32_avx2(
+    raw_cell: *const i32,
+    activated_cell: *mut i32,
+    features: *mut i32,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        for chunk in 0..4 {
+            let off = chunk * 8;
+            let raw = _mm256_loadu_si256(raw_cell.add(off) as *const __m256i);
+            let new_val = _mm256_max_epi32(raw, zero);
+            let old_val = _mm256_loadu_si256(activated_cell.add(off) as *const __m256i);
+            _mm256_storeu_si256(activated_cell.add(off) as *mut __m256i, new_val);
+            let diff = _mm256_sub_epi32(new_val, old_val);
+            let feat = _mm256_loadu_si256(features.add(off) as *const __m256i);
+            _mm256_storeu_si256(features.add(off) as *mut __m256i, _mm256_add_epi32(feat, diff));
+        }
+    }
+}
+
+#[inline(always)]
+fn restore_quantized_cell_dim32(
+    old_raw: &[i32; 32],
+    raw_cell: &mut [i32],
+    activated_cell: &mut [i32],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        assert!(raw_cell.len() >= 32 && activated_cell.len() >= 32);
+        // SAFETY: lengths verified above and compiled with target_feature = "avx2".
+        unsafe {
+            restore_quantized_cell_dim32_avx2(
+                old_raw.as_ptr(),
+                raw_cell.as_mut_ptr(),
+                activated_cell.as_mut_ptr(),
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for d in 0..32 {
+        let r = old_raw[d];
+        raw_cell[d] = r;
+        activated_cell[d] = r.max(0);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn restore_quantized_cell_dim32_avx2(
+    old_raw: *const i32,
+    raw_cell: *mut i32,
+    activated_cell: *mut i32,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        for chunk in 0..4 {
+            let off = chunk * 8;
+            let r = _mm256_loadu_si256(old_raw.add(off) as *const __m256i);
+            _mm256_storeu_si256(raw_cell.add(off) as *mut __m256i, r);
+            _mm256_storeu_si256(
+                activated_cell.add(off) as *mut __m256i,
+                _mm256_max_epi32(r, zero),
+            );
+        }
+    }
 }
 
 fn refresh_quantized_cell_activation(

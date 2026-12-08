@@ -251,6 +251,44 @@ mod exact_i8_tests {
         q.embeddings[0] = -2000;
         assert!(ExactI8Codebook::from_quantized(&q).is_err());
     }
+    #[test]
+    fn exact_i8_score_uniform_matches_cb2vec() {
+        let q = fixture();
+        let p = ExactI8Codebook::from_quantized(&q).unwrap();
+        let mut features = vec![0i32; 9 * 32];
+        for g in [25usize, 44usize] {
+            for seed in 0..16u64 {
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (seed.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                for (i, slot) in features.iter_mut().enumerate() {
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    *slot = if (v & 3) == 0 && seed > 0 {
+                        0
+                    } else if i % 2 == 0 {
+                        ((v >> 16) % 25_001) as i32
+                    } else {
+                        ((v >> 16) % 50_001) as i32 - 25_000
+                    };
+                }
+                let reference = cb2vec::score_quantized_uniform(
+                    &features,
+                    &QuantizedHeadView(&p.scorer),
+                    g,
+                )
+                .expect("reference forward");
+                let fast = p.score_uniform(&features, g);
+                assert!(
+                    (fast - reference).abs() <= 1e-5,
+                    "seed={seed} g={g}: fast={fast} vs reference={reference}"
+                );
+                let fast_cp = (fast * 13.171443).round() as i32;
+                let ref_cp = (reference * 13.171443).round() as i32;
+                assert_eq!(fast_cp, ref_cp, "seed={seed} g={g} cp mismatch");
+            }
+        }
+    }
 }
 
 impl QuantizedCodebookAccess for ExactI8Codebook {
@@ -276,7 +314,40 @@ impl QuantizedCodebookAccess for ExactI8Codebook {
         debug_assert_eq!(self.pattern_count(), 199827);
     }
     #[inline(always)]
+    fn prefetch_embedding(&self, pid: u32) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            let start = pid as usize * 32;
+            if start < self.table.len() {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        self.table.as_ptr().add(start) as *const i8,
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let _ = pid;
+    }
+
+    #[inline(always)]
     fn add_embedding_to(&self, pid: u32, out: &mut [i32]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            if out.len() == 32 && self.offsets.len() == 32 {
+                // SAFETY: `pid < 199827` and slice lengths verified by assert below.
+                let start = pid as usize * 32;
+                assert!(start + 32 <= self.table.len());
+                unsafe {
+                    add_embedding_to_dim32_avx2(
+                        self.table.as_ptr().add(start),
+                        self.offsets.as_ptr(),
+                        out.as_mut_ptr(),
+                    );
+                }
+                return;
+            }
+        }
         let start = pid as usize * self.scorer.dim;
         for ((x, &v), &z) in out
             .iter_mut()
@@ -288,6 +359,22 @@ impl QuantizedCodebookAccess for ExactI8Codebook {
     }
     #[inline(always)]
     fn add_embedding_delta_to(&self, old: u32, new: u32, out: &mut [i32]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            if out.len() == 32 {
+                let a = old as usize * 32;
+                let b = new as usize * 32;
+                assert!(a + 32 <= self.table.len() && b + 32 <= self.table.len());
+                unsafe {
+                    add_embedding_delta_to_dim32_avx2(
+                        self.table.as_ptr().add(a),
+                        self.table.as_ptr().add(b),
+                        out.as_mut_ptr(),
+                    );
+                }
+                return;
+            }
+        }
         let a = old as usize * self.scorer.dim;
         let b = new as usize * self.scorer.dim;
         for ((x, &o), &n) in out
@@ -300,7 +387,154 @@ impl QuantizedCodebookAccess for ExactI8Codebook {
     }
     #[inline]
     fn score_uniform(&self, f: &[i32], g: usize) -> f32 {
+        if f.len() == 9 * 32
+            && self.scorer.head.len() == 9 * 32
+            && self.scorer.factors.len() == 9 * 32 * 8
+            && g > 0
+        {
+            return score_uniform_dim32_rank8(f, &self.scorer, g);
+        }
         cb2vec::score_quantized_uniform(f, &QuantizedHeadView(&self.scorer), g)
             .expect("validated exact-i8 head")
+    }
+}
+
+#[inline]
+fn score_uniform_dim32_rank8(
+    features: &[i32],
+    scorer: &QuantizedCodebookWeights,
+    group_divisor: usize,
+) -> f32 {
+    const N: usize = 9 * 32;
+    assert!(features.len() >= N && scorer.head.len() >= N && scorer.factors.len() >= N * 8);
+    let (linear_acc, fm_raw) = {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: lengths asserted >= N / N*8 above and compiled with target_feature = "avx2".
+            unsafe {
+                score_uniform_dim32_rank8_avx2(
+                    features.as_ptr(),
+                    scorer.head.as_ptr(),
+                    scorer.factors.as_ptr(),
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            score_uniform_dim32_rank8_scalar(features, &scorer.head, &scorer.factors)
+        }
+    };
+    let feature_denom = scorer.embedding_scale as f64 * group_divisor as f64;
+    let head_denom = feature_denom * scorer.head_scale as f64;
+    let factor_denom = feature_denom * scorer.factor_scale as f64;
+    let logit = (scorer.bias as f64)
+        + (linear_acc as f64) / head_denom
+        + 0.5 * fm_raw / (factor_denom * factor_denom);
+    logit as f32
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn score_uniform_dim32_rank8_scalar(
+    features: &[i32],
+    head: &[i16],
+    factors: &[i16],
+) -> (i64, f64) {
+    const N: usize = 9 * 32;
+    let mut linear_acc = 0i64;
+    let mut sum = [0.0f64; 8];
+    let mut sq = [0.0f64; 8];
+    for i in 0..N {
+        let x = features[i];
+        linear_acc += i64::from(x) * i64::from(head[i]);
+        let xf = f64::from(x);
+        let base = i * 8;
+        for r in 0..8 {
+            let p = xf * f64::from(factors[base + r]);
+            sum[r] += p;
+            sq[r] += p * p;
+        }
+    }
+    let mut fm_raw = 0.0f64;
+    for r in 0..8 {
+        fm_raw += sum[r] * sum[r] - sq[r];
+    }
+    (linear_acc, fm_raw)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn score_uniform_dim32_rank8_avx2(
+    features: *const i32,
+    head: *const i16,
+    factors: *const i16,
+) -> (i64, f64) {
+    use std::arch::x86_64::*;
+    const N: usize = 9 * 32;
+    let mut linear_acc = 0i64;
+    unsafe {
+        let mut sum_lo = _mm256_setzero_pd();
+        let mut sum_hi = _mm256_setzero_pd();
+        let mut sq_lo = _mm256_setzero_pd();
+        let mut sq_hi = _mm256_setzero_pd();
+        for i in 0..N {
+            let x = *features.add(i);
+            linear_acc += i64::from(x) * i64::from(*head.add(i));
+            let f16 = _mm_loadu_si128(factors.add(i * 8) as *const __m128i);
+            let f32_all = _mm256_cvtepi16_epi32(f16);
+            let v_lo = _mm256_cvtepi32_pd(_mm256_castsi256_si128(f32_all));
+            let v_hi = _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(f32_all));
+            let x_pd = _mm256_set1_pd(f64::from(x));
+            let p_lo = _mm256_mul_pd(x_pd, v_lo);
+            let p_hi = _mm256_mul_pd(x_pd, v_hi);
+            sum_lo = _mm256_add_pd(sum_lo, p_lo);
+            sum_hi = _mm256_add_pd(sum_hi, p_hi);
+            sq_lo = _mm256_add_pd(sq_lo, _mm256_mul_pd(p_lo, p_lo));
+            sq_hi = _mm256_add_pd(sq_hi, _mm256_mul_pd(p_hi, p_hi));
+        }
+        let diff_lo = _mm256_sub_pd(_mm256_mul_pd(sum_lo, sum_lo), sq_lo);
+        let diff_hi = _mm256_sub_pd(_mm256_mul_pd(sum_hi, sum_hi), sq_hi);
+        let mut out_lo = [0.0f64; 4];
+        let mut out_hi = [0.0f64; 4];
+        _mm256_storeu_pd(out_lo.as_mut_ptr(), diff_lo);
+        _mm256_storeu_pd(out_hi.as_mut_ptr(), diff_hi);
+        let fm_raw =
+            (out_lo[0] + out_lo[1]) + (out_lo[2] + out_lo[3]) + (out_hi[0] + out_hi[1]) + (out_hi[2] + out_hi[3]);
+        (linear_acc, fm_raw)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn add_embedding_to_dim32_avx2(row: *const i8, offsets: *const i16, out: *mut i32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        for chunk in 0..4 {
+            let off = chunk * 8;
+            let v8 = _mm_loadl_epi64(row.add(off) as *const __m128i);
+            let v32 = _mm256_cvtepi8_epi32(v8);
+            let z16 = _mm_loadu_si128(offsets.add(off) as *const __m128i);
+            let z32 = _mm256_cvtepi16_epi32(z16);
+            let cur = _mm256_loadu_si256(out.add(off) as *const __m256i);
+            let sum = _mm256_add_epi32(cur, _mm256_add_epi32(v32, z32));
+            _mm256_storeu_si256(out.add(off) as *mut __m256i, sum);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn add_embedding_delta_to_dim32_avx2(old_row: *const i8, new_row: *const i8, out: *mut i32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        for chunk in 0..4 {
+            let off = chunk * 8;
+            let o8 = _mm_loadl_epi64(old_row.add(off) as *const __m128i);
+            let n8 = _mm_loadl_epi64(new_row.add(off) as *const __m128i);
+            let o32 = _mm256_cvtepi8_epi32(o8);
+            let n32 = _mm256_cvtepi8_epi32(n8);
+            let cur = _mm256_loadu_si256(out.add(off) as *const __m256i);
+            let sum = _mm256_add_epi32(cur, _mm256_sub_epi32(n32, o32));
+            _mm256_storeu_si256(out.add(off) as *mut __m256i, sum);
+        }
     }
 }

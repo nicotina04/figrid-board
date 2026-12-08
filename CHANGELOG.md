@@ -1,5 +1,14 @@
 # Changes
 
+## 1.6.1 (2026-12-09)
+
+* Bit-identical search, codebook evaluator, quiet policy and root VCT speedups with no public API changes:
+  * Precomputed dirty-cell and direction tables with a zero-lookup `LinePatternUndoStack`, deferred full-vocabulary lookup, read-only 1-ply leaf delta evaluation and dirty-region mask backup/restore.
+  * Per-color lazy codebook materialization and branchless AVX2 quantized scoring in `ExactI8Codebook`.
+  * Zero-allocation quiet policy scoring (AVX2 kernel for dim-32 width-16), preallocated per-ply search/quiescence scratch buffers, and TT-move-first non-PV ordering.
+  * Incremental `board.zobrist` and reusable transposition table / scratch buffers in root VCT.
+* Verified identical `(move, depth, score, nodes)` across 64 fixed-depth-9 positions (`1,069,501` nodes) and 24 multi-rule + 20x20 parity checks; ~3.3x-3.5x higher NPS (-65% to -67% time) at fixed depth 9 and +1.09 mean completed ply at 1 s/move.
+
 ## 1.6.0 (2026-12-02)
 
 * Speed up Freestyle threat classification, immediate-five checks, quiet move ordering and terminal-child search.

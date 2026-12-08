@@ -1,6 +1,6 @@
 [package]
 name = "figrid-board"
-version = "1.6.0"
+version = "1.6.1"
 authors = [
     "Hogyung Choi <devherdson@gmail.com>",
 ]

@@ -3,6 +3,7 @@ use super::engine;
 pub use super::{BOARD_SIZE, NativeBitBoard as BitBoard, NativeBitBoardIter as BitBoardIter};
 pub use crate::game::{GameResult, RuleSet, Stone};
 use std::fmt;
+use std::sync::OnceLock;
 pub type CellIdx = super::CellIdx;
 pub const NUM_CELLS: usize = BOARD_SIZE * BOARD_SIZE;
 pub const BITBOARD_WORDS: usize = NUM_CELLS.div_ceil(128);
@@ -208,6 +209,57 @@ impl CandidateFrontierState {
 /// index 0 occupies bits 21..20 and index 10 occupies bits 1..0.
 pub type LinePackedWindowState = Box<[[u32; 4]; NUM_CELLS]>;
 
+#[derive(Clone, Copy, Default)]
+struct LineFrontierEntry {
+    cell: u16,
+    dir: u8,
+    shift: u8,
+}
+
+#[derive(Clone, Copy)]
+struct LineFrontier {
+    len: u8,
+    entries: [LineFrontierEntry; 44],
+}
+
+impl Default for LineFrontier {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            entries: [LineFrontierEntry::default(); 44],
+        }
+    }
+}
+
+#[inline]
+fn line_frontier_cached(mv: Move) -> &'static [LineFrontierEntry] {
+    static FRONTIERS: OnceLock<Box<[LineFrontier; NUM_CELLS]>> = OnceLock::new();
+    let table = FRONTIERS.get_or_init(|| {
+        let mut all = Box::new([LineFrontier::default(); NUM_CELLS]);
+        for m in 0..NUM_CELLS {
+            let mut len = 0usize;
+            Board::for_line_pattern_frontier(m, |cell, dir_idx, offset| {
+                all[m].entries[len] = LineFrontierEntry {
+                    cell: cell as u16,
+                    dir: dir_idx as u8,
+                    shift: ((5 + offset) * 2) as u8,
+                };
+                len += 1;
+            });
+            all[m].len = len as u8;
+        }
+        all
+    });
+    let f = &table[mv];
+    &f.entries[..f.len as usize]
+}
+
+#[derive(Clone, Default)]
+struct LinePatternUndoStack {
+    frames: Vec<[u16; 44]>,
+    len: usize,
+}
+
 /// Search-only acceleration state kept outside [`Board`].
 ///
 /// This sidecar deliberately preserves the exact public `Board` field shape
@@ -221,6 +273,7 @@ pub struct BoardSearchState {
     candidate_frontier: Option<Box<CandidateFrontierState>>,
     d4_hash: Option<engine::d4_hash::D4HashState>,
     synchronized_position: Option<(u64, usize, RuleSet)>,
+    pattern_id_undo: LinePatternUndoStack,
 }
 
 impl BoardSearchState {
@@ -255,6 +308,7 @@ impl BoardSearchState {
         self.candidate_frontier = None;
         self.d4_hash = None;
         self.synchronized_position = None;
+        self.pattern_id_undo.len = 0;
         if packed_enabled {
             self.set_packed_line_windows_enabled(board, true);
         }
@@ -311,6 +365,7 @@ impl BoardSearchState {
         } else {
             self.line_packed_windows = None;
         }
+        self.pattern_id_undo.len = 0;
         self.record_position(board);
     }
 
@@ -431,6 +486,44 @@ impl BoardSearchState {
     }
 
     #[inline]
+    pub(crate) fn candidate_moves_into_synchronized(&self, board: &Board, out: &mut Vec<Move>) {
+        debug_assert!(
+            self.is_synchronized(board),
+            "BoardSearchState is stale for candidate generation"
+        );
+        out.clear();
+        if board.move_count == 0 {
+            out.push(to_idx(BOARD_SIZE / 2, BOARD_SIZE / 2));
+            return;
+        }
+        let Some(frontier) = self.candidate_frontier.as_ref() else {
+            board.candidate_moves_into(out);
+            return;
+        };
+        board.candidate_moves_from_frontier_into(frontier, out);
+    }
+
+    #[inline]
+    pub(crate) fn contains_candidate_synchronized(&self, board: &Board, mv: Move) -> bool {
+        debug_assert!(
+            self.is_synchronized(board),
+            "BoardSearchState is stale for candidate membership check"
+        );
+        if mv >= NUM_CELLS {
+            return false;
+        }
+        if board.move_count == 0 {
+            return mv == to_idx(BOARD_SIZE / 2, BOARD_SIZE / 2);
+        }
+        let is_cand = if let Some(frontier) = self.candidate_frontier.as_ref() {
+            frontier.candidates.get(mv)
+        } else {
+            board.is_radius2_candidate(mv)
+        };
+        is_cand && (!board.side_to_move_has_forbidden_points() || !board.is_forbidden_for_side_to_move(mv))
+    }
+
+    #[inline]
     pub(crate) fn candidate_moves_synchronized(&self, board: &Board) -> Vec<Move> {
         debug_assert!(
             self.is_synchronized(board),
@@ -463,6 +556,7 @@ impl BoardSearchState {
             mv,
             self.line_packed_windows.as_deref_mut(),
             self.candidate_frontier.as_deref_mut(),
+            Some(&mut self.pattern_id_undo),
         );
         if let Some(d4_hash) = self.d4_hash.as_mut() {
             d4_hash.apply_move(placed, mv);
@@ -491,6 +585,7 @@ impl BoardSearchState {
         board.undo_move_with_search_state(
             self.line_packed_windows.as_deref_mut(),
             self.candidate_frontier.as_deref_mut(),
+            Some(&mut self.pattern_id_undo),
         );
         if let (Some(d4_hash), Some((placed, mv))) = (self.d4_hash.as_mut(), removed) {
             d4_hash.apply_move(placed, mv);
@@ -676,27 +771,53 @@ impl Board {
 
     /// 빈 칸 주변(2칸 이내)만 후보로 생성 — 탐색 효율화
     pub fn candidate_moves(&self) -> Vec<Move> {
+        let mut moves = Vec::with_capacity(64);
+        self.candidate_moves_into(&mut moves);
+        moves
+    }
+
+    #[inline]
+    pub(crate) fn candidate_moves_into(&self, moves: &mut Vec<Move>) {
+        moves.clear();
         if self.move_count == 0 {
             // 첫 수: 천원
-            return vec![to_idx(BOARD_SIZE / 2, BOARD_SIZE / 2)];
+            moves.push(to_idx(BOARD_SIZE / 2, BOARD_SIZE / 2));
+            return;
         }
         let occupied = self.black.or(&self.white);
         let mut seen = occupied;
-        let mut moves = Vec::with_capacity(64);
         for cell in occupied.iter_ones() {
             let mask = CANDIDATE_NEIGHBOURS[cell];
             moves.extend(mask.and_not(&seen).iter_ones());
             seen = seen.or(&mask);
         }
-        moves
     }
 
-    fn candidate_moves_from_frontier(&self, frontier: &CandidateFrontierState) -> Vec<Move> {
-        let mut moves = Vec::with_capacity(frontier.candidates.count_ones() as usize);
+    #[inline]
+    pub(crate) fn is_radius2_candidate(&self, mv: Move) -> bool {
+        let occupied = self.black.or(&self.white);
+        if occupied.get(mv) {
+            return false;
+        }
+        CANDIDATE_NEIGHBOURS[mv].and(&occupied) != BitBoard::EMPTY
+    }
+
+    #[inline]
+    fn candidate_moves_from_frontier_into(
+        &self,
+        frontier: &CandidateFrontierState,
+        moves: &mut Vec<Move>,
+    ) {
+        moves.clear();
         for source in frontier.nonempty_sources.iter_ones() {
             moves.extend(frontier.by_min_source[source].iter_ones());
         }
         debug_assert_eq!(moves.len(), frontier.candidates.count_ones() as usize);
+    }
+
+    fn candidate_moves_from_frontier(&self, frontier: &CandidateFrontierState) -> Vec<Move> {
+        let mut moves = Vec::with_capacity(frontier.candidates.count_ones() as usize);
+        self.candidate_moves_from_frontier_into(frontier, &mut moves);
         moves
     }
 
@@ -763,7 +884,7 @@ impl Board {
 
     /// 착수
     pub fn make_move(&mut self, mv: Move) {
-        self.make_move_with_search_state(mv, None, None);
+        self.make_move_with_search_state(mv, None, None, None);
     }
 
     #[inline]
@@ -772,6 +893,7 @@ impl Board {
         mv: Move,
         line_packed_windows: Option<&mut [[u32; 4]; NUM_CELLS]>,
         candidate_frontier: Option<&mut CandidateFrontierState>,
+        pattern_id_undo: Option<&mut LinePatternUndoStack>,
     ) {
         debug_assert!(mv < NUM_CELLS);
         debug_assert!(self.is_empty(mv));
@@ -804,12 +926,14 @@ impl Board {
                 Stone::White => 2,
             },
             line_packed_windows,
+            pattern_id_undo,
+            false,
         );
     }
 
     /// 착수 취소
     pub fn undo_move(&mut self) {
-        self.undo_move_with_search_state(None, None);
+        self.undo_move_with_search_state(None, None, None);
     }
 
     #[inline]
@@ -817,6 +941,7 @@ impl Board {
         &mut self,
         line_packed_windows: Option<&mut [[u32; 4]; NUM_CELLS]>,
         candidate_frontier: Option<&mut CandidateFrontierState>,
+        pattern_id_undo: Option<&mut LinePatternUndoStack>,
     ) {
         if let Some(mv) = self.history.pop() {
             self.side_to_move = self.side_to_move.opponent();
@@ -840,7 +965,7 @@ impl Board {
 
             // Pattern4 state cache: mv 주변 4방향 ±5 cell 다시 read+lookup.
             // mv는 이미 cleared된 상태라 새 윈도우에서 mv = empty.
-            self.update_line_patterns_around(mv, 0, line_packed_windows);
+            self.update_line_patterns_around(mv, 0, line_packed_windows, pattern_id_undo, true);
         }
     }
 
@@ -892,23 +1017,55 @@ impl Board {
         mv: Move,
         new_cell: u32,
         line_packed_windows: Option<&mut [[u32; 4]; NUM_CELLS]>,
+        pattern_id_undo: Option<&mut LinePatternUndoStack>,
+        is_undo: bool,
     ) {
         const DIRS: [(i32, i32); 4] = [(0, 1), (1, 0), (1, 1), (1, -1)];
         debug_assert!(new_cell <= 2);
+        let frontier = line_frontier_cached(mv);
         if let Some(windows) = line_packed_windows {
             let ids = &mut self.line_pattern_ids;
-            Self::for_line_pattern_frontier(mv, |cell, dir_idx, offset| {
-                // The changed board cell is at window index (5 - offset).
-                // Index 10 is in the low bits, hence:
-                // shift = (10 - (5 - offset)) * 2 = (5 + offset) * 2.
-                let shift = ((5 + offset) * 2) as u32;
-                let mask = 0b11u32 << shift;
-                let packed = (windows[cell][dir_idx] & !mask) | (new_cell << shift);
+            if is_undo {
+                if let Some(undo) = pattern_id_undo.filter(|u| u.len > 0) {
+                    undo.len -= 1;
+                    let saved = &undo.frames[undo.len];
+                    for (k, e) in frontier.iter().enumerate() {
+                        let cell = e.cell as usize;
+                        let dir_idx = e.dir as usize;
+                        windows[cell][dir_idx] &= !(0b11u32 << e.shift);
+                        ids[cell][dir_idx] = saved[k];
+                    }
+                    return;
+                }
+            } else if let Some(undo) = pattern_id_undo {
+                if undo.len == undo.frames.len() {
+                    undo.frames.push([0; 44]);
+                }
+                let saved = &mut undo.frames[undo.len];
+                for (k, e) in frontier.iter().enumerate() {
+                    let cell = e.cell as usize;
+                    let dir_idx = e.dir as usize;
+                    saved[k] = ids[cell][dir_idx];
+                    let mask = 0b11u32 << e.shift;
+                    let packed = (windows[cell][dir_idx] & !mask) | (new_cell << e.shift);
+                    windows[cell][dir_idx] = packed;
+                    ids[cell][dir_idx] = engine::pattern_table::lookup_mapped_id(packed);
+                }
+                undo.len += 1;
+                return;
+            }
+            for e in frontier {
+                let cell = e.cell as usize;
+                let dir_idx = e.dir as usize;
+                let mask = 0b11u32 << e.shift;
+                let packed = (windows[cell][dir_idx] & !mask) | (new_cell << e.shift);
                 windows[cell][dir_idx] = packed;
                 ids[cell][dir_idx] = engine::pattern_table::lookup_mapped_id(packed);
-            });
+            }
         } else {
-            Self::for_line_pattern_frontier(mv, |cell, dir_idx, _offset| {
+            for e in frontier {
+                let cell = e.cell as usize;
+                let dir_idx = e.dir as usize;
                 let (dr, dc) = DIRS[dir_idx];
                 let r = (cell / BOARD_SIZE) as i32;
                 let c = (cell % BOARD_SIZE) as i32;
@@ -917,7 +1074,7 @@ impl Board {
                 let packed = engine::pattern_table::pack_window(&window);
                 self.line_pattern_ids[cell][dir_idx] =
                     engine::pattern_table::lookup_mapped_id(packed);
-            });
+            }
         }
     }
 

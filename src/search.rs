@@ -223,8 +223,9 @@ const POLICY_MOVE_PRUNE_RANK: usize = 8;
 
 /// A move whose only threat value is occupying the square where the opponent would make an open or broken three. With
 /// [`Searcher::set_demote_preempt_three`] such moves are not forcing and sit in the quiet tier.
-fn is_preempt_three(my: ThreatKind, opp: ThreatKind) -> bool {
-    !is_forcing_kind(my) && matches!(opp, ThreatKind::OpenThree | ThreatKind::JumpThree)
+fn is_preempt_three_with_d3(my: ThreatKind, opp: ThreatKind, double_three_forcing: bool) -> bool {
+    !is_forcing_kind_with_d3(my, double_three_forcing)
+        && matches!(opp, ThreatKind::OpenThree | ThreatKind::JumpThree)
 }
 
 /// P-CB2: policy-rank-conditioned reduction/pruning.
@@ -1120,6 +1121,9 @@ pub struct Searcher {
     direct_winning_child: bool,
     retry_full: bool,
     root_beta_cut: bool,
+    use_double_three_forcing: bool,
+    use_one_reply_ext: bool,
+    one_reply_ext_used: u8,
     // Distinct TT replies seen while searching each child of the current root.
     root_child_replies: [[u16; 2]; NUM_CELLS],
     /// Reverse futility pruning at shallow non-PV nodes.
@@ -1190,6 +1194,9 @@ impl Searcher {
             direct_winning_child: true,
             retry_full: true,
             root_beta_cut: true,
+            use_double_three_forcing: true,
+            use_one_reply_ext: true,
+            one_reply_ext_used: 0,
             root_child_replies: [[u16::MAX; 2]; NUM_CELLS],
             use_reverse_futility: true,
             census: engine::p4r0_census::ForcedCensus::default(),
@@ -1328,7 +1335,7 @@ impl Searcher {
         config_summary(
             self.use_forced_restriction,
             &format!(
-                "keep_tt={}; partial_iteration={}; reverse_futility={}; prior_reply={}; root_reuse={}; forced_skip_eval={}; qfive_prefilter={}; retry_full={}; root_beta_cut={}; paired_threats={}; packed_open_twos={}; sparse_fives={}; direct_winning_child={}; ",
+                "keep_tt={}; partial_iteration={}; reverse_futility={}; prior_reply={}; root_reuse={}; forced_skip_eval={}; qfive_prefilter={}; retry_full={}; root_beta_cut={}; paired_threats={}; packed_open_twos={}; sparse_fives={}; direct_winning_child={}; double_three_forcing={}; one_reply_ext={}; ",
                 on_off(self.keep_tt),
                 on_off(self.use_partial_iteration),
                 on_off(self.use_reverse_futility),
@@ -1342,6 +1349,8 @@ impl Searcher {
                 on_off(self.packed_open_twos),
                 on_off(self.sparse_fives),
                 on_off(self.direct_winning_child),
+                on_off(self.use_double_three_forcing),
+                on_off(self.use_one_reply_ext),
             ),
         )
     }
@@ -1384,6 +1393,14 @@ impl Searcher {
 
     pub fn set_root_beta_cut(&mut self, enabled: bool) {
         self.root_beta_cut = enabled;
+    }
+
+    pub fn set_use_double_three_forcing(&mut self, enabled: bool) {
+        self.use_double_three_forcing = enabled;
+    }
+
+    pub fn set_use_one_reply_ext(&mut self, enabled: bool) {
+        self.use_one_reply_ext = enabled;
     }
 
     pub fn set_node_limit(&mut self, limit: Option<u64>) {
@@ -1624,8 +1641,10 @@ impl Searcher {
 
     #[inline]
     fn move_is_forcing(&self, my_kind: ThreatKind, opp_kind: ThreatKind) -> bool {
-        let mut is_forcing = is_forcing_kind(my_kind) || is_forcing_kind(opp_kind);
-        if is_forcing && self.demote_preempt_three && is_preempt_three(my_kind, opp_kind) {
+        let d3 = self.use_double_three_forcing;
+        let mut is_forcing =
+            is_forcing_kind_with_d3(my_kind, d3) || is_forcing_kind_with_d3(opp_kind, d3);
+        if is_forcing && self.demote_preempt_three && is_preempt_three_with_d3(my_kind, opp_kind, d3) {
             is_forcing = false;
         }
         is_forcing
@@ -2552,6 +2571,7 @@ impl Searcher {
             self.profile_add(SearchProfileBucket::MovegenOrder, profile_start);
 
             let mut forced_only: Option<Move> = None;
+            let mut is_only_block = false;
             let mut known_win = None;
             if !tt_tried && self.use_forced_restriction {
                 use engine::p4r0_census::SoundReply;
@@ -2563,7 +2583,10 @@ impl Searcher {
                         known_win = Some(mv);
                         forced_only = Some(mv);
                     }
-                    SoundReply::OnlyBlock(mv) => forced_only = Some(mv),
+                    SoundReply::OnlyBlock(mv) => {
+                        forced_only = Some(mv);
+                        is_only_block = true;
+                    }
                     SoundReply::Lost => {
                         return Some((
                             0,
@@ -2579,11 +2602,22 @@ impl Searcher {
             }
 
             if let Some(only) = forced_only {
+                let extend = self.use_one_reply_ext
+                    && is_only_block
+                    && ply < 24
+                    && depth <= 10
+                    && self.one_reply_ext_used < 6;
+                let child_depth = if extend {
+                    self.one_reply_ext_used += 1;
+                    depth + 1
+                } else {
+                    depth
+                };
                 let _ = self.search_alpha_beta_child(
                     board,
                     weights,
                     inc,
-                    depth,
+                    child_depth,
                     ply,
                     searched_moves,
                     only,
@@ -2599,6 +2633,9 @@ impl Searcher {
                     &mut best_score,
                     &mut best_move_at_node,
                 );
+                if extend {
+                    self.one_reply_ext_used -= 1;
+                }
                 searched_moves += 1;
             } else {
                 if !tt_tried && rfp_possible {
@@ -3117,10 +3154,19 @@ impl Searcher {
                 qs.forcing.push((mv, attack));
                 continue;
             }
+            if self.use_double_three_forcing
+                && matches!(my_kind, ThreatKind::DoubleThree)
+                && board.is_legal_move(mv)
+            {
+                qs.forcing.push((mv, 500_000));
+                continue;
+            }
 
             // ??? OpenFour ????븐뼐??????⑤슢?????壤굿??띾????????????ル??????(??????opp_kind ?????.
             if matches!(opp_kind, ThreatKind::OpenFour) {
                 qs.forcing.push((mv, 700_000));
+            } else if self.use_double_three_forcing && matches!(opp_kind, ThreatKind::DoubleThree) {
+                qs.forcing.push((mv, 450_000));
             }
         }
 
@@ -3377,8 +3423,12 @@ impl Searcher {
         let block_tier = MOVE_BLOCK_TABLE[opp_kind as usize];
         let mut tier_score = attack_tier.max(block_tier);
 
-        let mut is_forcing = is_forcing_kind(my_kind) || is_forcing_kind(opp_kind);
-        if is_forcing && self.demote_preempt_three && is_preempt_three(my_kind, opp_kind) {
+        let mut is_forcing = is_forcing_kind_with_d3(my_kind, self.use_double_three_forcing)
+            || is_forcing_kind_with_d3(opp_kind, self.use_double_three_forcing);
+        if is_forcing
+            && self.demote_preempt_three
+            && is_preempt_three_with_d3(my_kind, opp_kind, self.use_double_three_forcing)
+        {
             is_forcing = false;
             tier_score = 0;
         }
@@ -3629,8 +3679,13 @@ fn may_complete_five(stones: &BitBoard) -> bool {
 }
 
 #[inline]
-fn is_forcing_kind(kind: ThreatKind) -> bool {
-    (FORCING_MASK >> (kind as u16)) & 1 != 0
+fn is_forcing_kind_with_d3(kind: ThreatKind, double_three_forcing: bool) -> bool {
+    let mask = if double_three_forcing {
+        FORCING_MASK | (1 << 7)
+    } else {
+        FORCING_MASK
+    };
+    (mask >> (kind as u16)) & 1 != 0
 }
 
 /// Threat-gated LMR reduction ????????????
@@ -3787,9 +3842,10 @@ mod tests {
         assert_eq!(board.side_to_move, Stone::Black);
         // White would make an open three on (7, 9); for Black that square is only a pre-emptive block.
         let square = to_idx(7, 9);
-        assert!(is_preempt_three(
+        assert!(is_preempt_three_with_d3(
             classify_move_fast(&board, square, Stone::Black),
-            classify_move_fast(&board, square, Stone::White)
+            classify_move_fast(&board, square, Stone::White),
+            false,
         ));
         let forcing_of = |searcher: &Searcher| {
             searcher
@@ -4941,6 +4997,25 @@ mod search_switch_tests {
                     assert!(got.1.abs() < WIN_SCORE - 100, "limit {limit}");
                 }
             }
+        }
+
+        #[test]
+        fn t12_switches_default_on_and_toggle_in_summary() {
+            let mut s = searcher();
+            let on_summary = s.config_summary().unwrap();
+            for key in ["double_three_forcing=on", "one_reply_ext=on"] {
+                assert!(on_summary.contains(key), "missing {key} in {on_summary}");
+            }
+            s.set_use_double_three_forcing(false);
+            s.set_use_one_reply_ext(false);
+            let off_summary = s.config_summary().unwrap();
+            for key in ["double_three_forcing=off", "one_reply_ext=off"] {
+                assert!(off_summary.contains(key), "missing {key} in {off_summary}");
+            }
+            let weights = weights();
+            let mut board = board_after(&OPENING);
+            let res = found(&mut s, &mut board, &weights, 4);
+            assert!(res.0.is_some());
         }
     }
 }

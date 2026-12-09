@@ -852,6 +852,8 @@ impl Engine {
         searcher.set_forced_skip_eval(search_switch_enabled("NORU_FORCED_SKIP_EVAL"));
         searcher.set_retry_full(search_switch_enabled("NORU_RETRY_FULL"));
         searcher.set_root_beta_cut(search_switch_enabled("NORU_ROOT_BETA_CUT"));
+        searcher.set_use_double_three_forcing(search_switch_enabled("NORU_DOUBLE_THREE_FORCING"));
+        searcher.set_use_one_reply_ext(search_switch_enabled("NORU_ONE_REPLY_EXT"));
         let search_config = searcher.config_summary()?;
         #[cfg(feature = "codebook-eval")]
         let codebook_config = {

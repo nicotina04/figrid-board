@@ -1,5 +1,14 @@
 # Changes
 
+## 1.6.2 (2026-12-09)
+
+* Two tactical search improvements, on by default in `Searcher` and `pbrain-figrid`:
+  * Classify and expand double-three threats in forcing move ordering and quiescence search (`Searcher::set_use_double_three_forcing`, `NORU_DOUBLE_THREE_FORCING`, default ON).
+  * Extend single forced replies (`SoundReply::OnlyBlock`) by +1 ply within bounded depth/ply limits (`Searcher::set_use_one_reply_ext`, `NORU_ONE_REPLY_EXT`, default ON, guarded by `ply < 24 && depth <= 10 && one_reply_ext_used < 6`).
+* Verified in matched-opening external games (1,000 ms/move, KG12 balanced openings `806..999`, 194 openings × 2 colors = 388 games per arm):
+  * Against Pela: `323.0/388 (83.25%)` vs `1.6.1` `300.0/388 (77.32%)` (`+23.0` points / `+5.93 pp`, paired 95% CI `[+4.5, +41.5]`, Black `+13.0`, White `+10.0`, 0 errors).
+  * Exploratory benchmark vs Rapfi 0.43.01 (Mix9svq NNUE, 1 thread, 1,000 ms, KG12 `0..49`, 100 games/arm): `1.0/100 (1.00%)` for both `1.6.1` and `1.6.2`.
+
 ## 1.6.1 (2026-12-09)
 
 * Bit-identical search, codebook evaluator, quiet policy and root VCT speedups with no public API changes:

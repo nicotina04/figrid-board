@@ -16,7 +16,7 @@
 - **Do not add fields to `Board`**: `Board` exposes 10 public fields without `#[non_exhaustive]` and is locked by `tests/board_public_api_compat.rs`.
 - **Keep `SearchProfileSnapshot` and public `Searcher` signatures compatible** across patch/minor releases.
 - **No dead hot-path remnants**: when removing discarded/rejected features, remove all branches and fields from `alpha_beta`, `qsearch`, `order_moves`, `vct`, and `codebook_eval`. Keep public setters only as empty no-op stubs if backwards compatibility requires them.
-- **Release defaults must match verified defaults**: keep `Searcher::new()` and `bin/pbrain_engine.rs` aligned (e.g. `prior_reply`, `forced_skip_eval`, `qfive_prefilter`, `paired_threats`, `packed_open_twos`, `sparse_fives`, `direct_winning_child`, `retry_full`, `root_beta_cut` ON by default since 1.6.0). Always inspect the startup `MESSAGE config:` line when verifying binaries.
+- **Release defaults must match verified defaults**: keep `Searcher::new()` and `bin/pbrain_engine.rs` aligned (e.g. `prior_reply`, `forced_skip_eval`, `qfive_prefilter`, `paired_threats`, `packed_open_twos`, `sparse_fives`, `direct_winning_child`, `retry_full`, `root_beta_cut`, `double_three_forcing`, `one_reply_ext` ON by default since 1.6.0–1.6.2). Always inspect the startup `MESSAGE config:` line when verifying binaries.
 - **No research harness hooks in `src/` or `bin/` on `main`**: environment/diagnostic toggles such as `FIGRID_SERIES_*`, `PILOT_*`, or ad-hoc telemetry belong in isolated research sandboxes, never in public releases.
 
 ## 3. Hot-Path Performance Engineering Rules
